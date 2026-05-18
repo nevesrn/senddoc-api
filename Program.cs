@@ -415,34 +415,13 @@ app.MapPost("/api/notificacoes/{xIdMessage}/certificado", async (
     if (!(status == 12 || status == 13 || status == 14))
         return Results.BadRequest(new { message = "Certificado disponÃ­vel apenas para entregue, aberto ou clicado." });
 
-    // 2) Descobre nome do blob JSON: preferimos padrÃ£o N{codigo}.json (tenta .json e .Json)
+    // 2) Descobre nome do JSON: pasta do arquivo original, Legacy, e por fim NOTIFICACAO.
     string codigoVal = SafeString(row.codigo);
-    var candidates = new List<string>
-    {
-        $"N{codigoVal}.json",
-        $"N{codigoVal}.Json"
-    };
-
-    // 3) Tenta baixar do Azure Blob (com fallbacks de nome)
     Stream? stream = null;
-    foreach (var name in candidates)
+    foreach (var name in BuildNotificationJsonCandidates(codigoVal, SafeString(row.Arquivo_Nome)))
     {
         stream = await blobSvc.TryDownloadAsync(name, ct);
         if (stream != null) break;
-    }
-    if (stream is null)
-    {
-        // fallback: tenta usar nome do arquivo com .json/.Json
-        string arquivo = SafeString(row.Arquivo_Nome);
-        var altNames = new List<string>();
-        if (arquivo.EndsWith(".json", StringComparison.Ordinal)) altNames.Add(arquivo);
-        else if (arquivo.EndsWith(".Json", StringComparison.Ordinal)) altNames.Add(arquivo);
-        else { altNames.Add(arquivo + ".json"); altNames.Add(arquivo + ".Json"); }
-        foreach (var alt in altNames)
-        {
-            stream = await blobSvc.TryDownloadAsync(alt, ct);
-            if (stream != null) break;
-        }
     }
     if (stream is null) return Results.NotFound(new { message = "Arquivo JSON da notificaÃ§Ã£o nÃ£o encontrado no storage." });
 
@@ -488,9 +467,8 @@ app.MapGet("/api/notificacoes/{xIdMessage}/certificado/available", async (
         return Results.Ok(new { available = false, reason = "status_invalido" });
 
     string codigoVal = (row.codigo?.ToString() ?? string.Empty).Trim();
-    var names = new [] { $"N{codigoVal}.json", $"N{codigoVal}.Json" };
     Stream? s = null;
-    foreach (var n in names)
+    foreach (var n in BuildNotificationJsonCandidates(codigoVal, (row.Arquivo_Nome?.ToString() ?? string.Empty).Trim()))
     {
         s = await blobSvc.TryDownloadAsync(n, ct);
         if (s != null) break;
@@ -502,11 +480,13 @@ app.MapGet("/api/notificacoes/{xIdMessage}/certificado/available", async (
 // Disponibilidade por nÃºmero de notificaÃ§Ã£o (ex.: notif=7779999)
 app.MapGet("/api/notificacoes/certificado/available", async (
     string notif,
+    IConfiguration cfg,
     IAzureBlobService blobSvc,
     CancellationToken ct) =>
 {
     if (string.IsNullOrWhiteSpace(notif)) return Results.BadRequest(new { available = false, reason = "notif_invalido" });
-    var candidates = BuildCandidates(notif);
+    var arquivoOriginal = await TryGetNotificationOriginalFileNameAsync(cfg, notif, ct);
+    var candidates = BuildNotificationJsonCandidates(notif, arquivoOriginal);
     System.IO.Stream? s = null;
     foreach (var n in candidates)
     {
@@ -530,47 +510,20 @@ app.MapGet("/api/notificacoes/certificado/available", async (
         }
         return false;
     }
-    static List<string> BuildCandidates(string raw)
-    {
-        var s = (raw ?? string.Empty).Trim();
-        var list = new List<string>();
-        if (s.EndsWith(".json", StringComparison.Ordinal) || s.EndsWith(".Json", StringComparison.Ordinal))
-        {
-            list.Add(s);
-            if (!s.StartsWith("N", StringComparison.OrdinalIgnoreCase))
-            {
-                // tambÃ©m tenta com prefixo N
-                var idx = s.LastIndexOf('.')
-                          ;
-                if (idx > 0)
-                {
-                    var baseName = s.Substring(0, idx);
-                    var ext = s.Substring(idx);
-                    list.Add("N" + baseName + ext);
-                }
-            }
-        }
-        else
-        {
-            var baseName = s.StartsWith("N", StringComparison.OrdinalIgnoreCase) ? s : ("N" + s);
-            list.Add(baseName + ".json");
-            list.Add(baseName + ".Json");
-            list.Add(baseName + ".JSON");
-        }
-        return list.Distinct(StringComparer.Ordinal).ToList();
-    }
 }).RequireAuthorization();
 
 // GeraÃ§Ã£o por nÃºmero de notificaÃ§Ã£o (ex.: notif=7779999)
 app.MapPost("/api/notificacoes/certificado", async (
     string notif,
     HttpContext ctx,
+    IConfiguration cfg,
     IAzureBlobService blobSvc,
     ICertificateService certSvc,
     CancellationToken ct) =>
 {
     if (string.IsNullOrWhiteSpace(notif)) return Results.BadRequest(new { message = "notif_invalido" });
-    var candidates = BuildCandidates(notif);
+    var arquivoOriginal = await TryGetNotificationOriginalFileNameAsync(cfg, notif, ct);
+    var candidates = BuildNotificationJsonCandidates(notif, arquivoOriginal);
     System.IO.Stream? s = null;
     foreach (var n in candidates)
     {
@@ -606,33 +559,6 @@ app.MapPost("/api/notificacoes/certificado", async (
     var fileName = $"certificado_{notif}_{DateTime.UtcNow:yyyyMMddHHmmss}.pdf";
     ctx.Response.Headers["Content-Disposition"] = $"attachment; filename=\"{fileName}\"";
     return Results.File(pdf, "application/pdf", fileName);
-    static List<string> BuildCandidates(string raw)
-    {
-        var s = (raw ?? string.Empty).Trim();
-        var list = new List<string>();
-        if (s.EndsWith(".json", StringComparison.Ordinal) || s.EndsWith(".Json", StringComparison.Ordinal))
-        {
-            list.Add(s);
-            if (!s.StartsWith("N", StringComparison.OrdinalIgnoreCase))
-            {
-                var idx = s.LastIndexOf('.');
-                if (idx > 0)
-                {
-                    var baseName = s.Substring(0, idx);
-                    var ext = s.Substring(idx);
-                    list.Add("N" + baseName + ext);
-                }
-            }
-        }
-        else
-        {
-            var baseName = s.StartsWith("N", StringComparison.OrdinalIgnoreCase) ? s : ("N" + s);
-            list.Add(baseName + ".json");
-            list.Add(baseName + ".Json");
-            list.Add(baseName + ".JSON");
-        }
-        return list.Distinct(StringComparer.Ordinal).ToList();
-    }
 }).RequireAuthorization();
 
 app.MapPost("/api/notificacoes/certificado/email", async (
@@ -661,7 +587,8 @@ app.MapPost("/api/notificacoes/certificado/email", async (
         return Results.BadRequest(new { message = "email_invalido" });
     }
 
-    var jsonBytes = await TryLoadNotificationJsonAsync(blobSvc, request.Notif, ct);
+    var arquivoOriginal = await TryGetNotificationOriginalFileNameAsync(cfg, request.Notif, ct);
+    var jsonBytes = await TryLoadNotificationJsonAsync(blobSvc, request.Notif, arquivoOriginal, ct);
     if (jsonBytes is null)
         return Results.NotFound(new { message = "Arquivo JSON não encontrado no storage." });
 
@@ -4661,9 +4588,9 @@ static bool HasValidFixedHash(HttpRequest request, IConfiguration cfg)
     return CryptographicOperations.FixedTimeEquals(expectedBytes, providedBytes);
 }
 
-static async Task<byte[]?> TryLoadNotificationJsonAsync(IAzureBlobService blobSvc, string notif, CancellationToken ct)
+static async Task<byte[]?> TryLoadNotificationJsonAsync(IAzureBlobService blobSvc, string notif, string? arquivoOriginal, CancellationToken ct)
 {
-    foreach (var candidate in BuildNotificationJsonCandidates(notif))
+    foreach (var candidate in BuildNotificationJsonCandidates(notif, arquivoOriginal))
     {
         await using var stream = await blobSvc.TryDownloadAsync(candidate, ct);
         if (stream is null)
@@ -4675,6 +4602,29 @@ static async Task<byte[]?> TryLoadNotificationJsonAsync(IAzureBlobService blobSv
     }
 
     return null;
+}
+
+static async Task<string?> TryGetNotificationOriginalFileNameAsync(IConfiguration cfg, string notif, CancellationToken ct)
+{
+    var codigo = NormalizeNotificationCode(notif);
+    if (string.IsNullOrWhiteSpace(codigo))
+        return null;
+
+    try
+    {
+        await using var cn = new SqlConnection(cfg.GetConnectionString("DefaultConnection"));
+        return await cn.QueryFirstOrDefaultAsync<string?>(@"SELECT TOP 1 ea.Arquivo_Nome
+                                                           FROM Emails e
+                                                           JOIN Email_Arquivo ea ON e.Arquivo_id = ea.Arquivo_Id
+                                                           JOIN Email_Cliente ec ON e.Email_Cliente_Id = ec.Id
+                                                           WHERE ec.codigo = @codigo
+                                                           ORDER BY e.dtEnvio DESC",
+            new { codigo });
+    }
+    catch
+    {
+        return null;
+    }
 }
 
 static bool HasAllowedNotificationEvent(JsonDocument json)
@@ -4692,7 +4642,27 @@ static bool HasAllowedNotificationEvent(JsonDocument json)
     return false;
 }
 
-static List<string> BuildNotificationJsonCandidates(string raw)
+static List<string> BuildNotificationJsonCandidates(string raw, string? arquivoOriginal)
+{
+    var list = new List<string>();
+    var jsonNames = BuildNotificationJsonFileNames(raw);
+    var originalFolder = ExtractOriginalNotificationFolderName(arquivoOriginal);
+
+    if (!string.IsNullOrWhiteSpace(originalFolder))
+    {
+        foreach (var jsonName in jsonNames)
+            list.Add($"/NOT PROCESSANDO/JOIN/{originalFolder}/{jsonName}");
+    }
+
+    foreach (var jsonName in jsonNames)
+        list.Add($"/NOT PROCESSANDO/JOIN/Legacy/{jsonName}");
+
+    list.AddRange(jsonNames);
+
+    return list.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+}
+
+static List<string> BuildNotificationJsonFileNames(string raw)
 {
     var s = (raw ?? string.Empty).Trim();
     var list = new List<string>();
@@ -4719,6 +4689,29 @@ static List<string> BuildNotificationJsonCandidates(string raw)
     }
 
     return list.Distinct(StringComparer.Ordinal).ToList();
+}
+
+static string NormalizeNotificationCode(string raw)
+{
+    var s = (raw ?? string.Empty).Trim();
+    var fileName = s.Replace('\\', '/').Split('/', StringSplitOptions.RemoveEmptyEntries).LastOrDefault() ?? s;
+    if (fileName.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
+        fileName = fileName[..fileName.LastIndexOf('.')];
+    if (fileName.StartsWith("N", StringComparison.OrdinalIgnoreCase))
+        fileName = fileName[1..];
+    return fileName.Trim();
+}
+
+static string? ExtractOriginalNotificationFolderName(string? arquivoOriginal)
+{
+    var s = (arquivoOriginal ?? string.Empty).Trim();
+    if (string.IsNullOrWhiteSpace(s))
+        return null;
+
+    return s.Replace('\\', '/')
+            .Trim('/')
+            .Split('/', StringSplitOptions.RemoveEmptyEntries)
+            .LastOrDefault();
 }
 
 static string BuildWhatsAppCertificateEvidenceHtml(WhatsAppCertificateEvidence e)
