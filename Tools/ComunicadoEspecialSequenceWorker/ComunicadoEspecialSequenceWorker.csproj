@@ -1,0 +1,45 @@
+<Project Sdk="Microsoft.NET.Sdk.Worker">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net9.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Azure.Storage.Blobs" Version="12.24.0" />
+    <PackageReference Include="Azure.Storage.Files.Shares" Version="12.20.0" />
+    <PackageReference Include="Dapper" Version="2.1.66" />
+    <PackageReference Include="DinkToPdf" Version="1.0.8" />
+    <PackageReference Include="HtmlRendererCore.PdfSharpCore" Version="1.0.1" />
+    <PackageReference Include="itext7" Version="7.2.5" />
+    <PackageReference Include="Microsoft.Data.SqlClient" Version="6.0.2" />
+    <PackageReference Include="Microsoft.Extensions.Configuration.Binder" Version="9.0.6" />
+    <PackageReference Include="Microsoft.Extensions.Hosting" Version="9.0.6" />
+    <PackageReference Include="Microsoft.Extensions.Hosting.WindowsServices" Version="9.0.6" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Compile Include="..\..\Services\ComunicadosEspeciaisSequence\ComunicadoEspecialContactSequence.cs" Link="Sequence\ComunicadoEspecialContactSequence.cs" />
+    <Compile Include="..\..\Services\ComunicadosEspeciaisSequence\ComunicadoEspecialWhatsAppHealthCheck.cs" Link="Sequence\ComunicadoEspecialWhatsAppHealthCheck.cs" />
+    <Compile Include="..\..\Services\ComunicadosEspeciaisSequence\ComunicadoEspecialWhatsAppConsentSender.cs" Link="Sequence\ComunicadoEspecialWhatsAppConsentSender.cs" />
+    <Compile Include="..\..\Services\ComunicadosEspeciaisSequence\ComunicadoEspecialWhatsAppPostConsentSender.cs" Link="Sequence\ComunicadoEspecialWhatsAppPostConsentSender.cs" />
+    <Compile Include="..\..\Services\ComunicadosEspeciaisSequence\ComunicadoEspecialWhatsAppContentHelpers.cs" Link="Sequence\ComunicadoEspecialWhatsAppContentHelpers.cs" />
+    <Compile Include="..\..\Services\ComunicadosEspeciaisSequence\ComunicadoEspecialJoinJsonReader.cs" Link="Sequence\ComunicadoEspecialJoinJsonReader.cs" />
+    <Compile Include="..\..\Services\ComunicadosEspeciaisSequence\ComunicadoEspecialWhatsAppEvolutionClient.cs" Link="Sequence\ComunicadoEspecialWhatsAppEvolutionClient.cs" />
+    <Compile Include="..\..\Services\ComunicadosEspeciaisSequence\ComunicadoEvolutionSendResult.cs" Link="Sequence\ComunicadoEvolutionSendResult.cs" />
+    <Compile Include="..\..\Services\CertificateStoragePaths.cs" Link="Services\CertificateStoragePaths.cs" />
+    <Compile Include="..\..\Services\ICertificateComunicadoNovoService.cs" Link="Services\ICertificateComunicadoNovoService.cs" />
+    <Compile Include="..\..\Services\ComunicadosEspeciaisImport\ComunicadosEspeciaisWhatsAppLetterPdf.cs" Link="Import\ComunicadosEspeciaisWhatsAppLetterPdf.cs" />
+    <Compile Include="..\..\Services\ComunicadosEspeciaisImport\ComunicadosEspeciaisPreviewPdfGenerator.cs" Link="Import\ComunicadosEspeciaisPreviewPdfGenerator.cs" />
+    <Compile Include="..\..\Services\ComunicadosEspeciaisImport\ComunicadosEspeciaisPdfNativePaths.cs" Link="Import\ComunicadosEspeciaisPdfNativePaths.cs" />
+    <Compile Include="..\..\Services\ComunicadosEspeciaisImport\ComunicadosEspeciaisHtmlImageInliner.cs" Link="Import\ComunicadosEspeciaisHtmlImageInliner.cs" />
+    <Compile Include="..\..\Services\ComunicadosEspeciaisImport\ComunicadosEspeciaisTemplateHtml.cs" Link="Import\ComunicadosEspeciaisTemplateHtml.cs" />
+    <Compile Include="..\..\Services\ComunicadosEspeciaisImport\ComunicadosEspeciaisTemplateUrls.cs" Link="Import\ComunicadosEspeciaisTemplateUrls.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Update="appsettings.example.json" CopyToOutputDirectory="PreserveNewest" />
+    <None Update="appsettings.local.json" CopyToOutputDirectory="PreserveNewest" Condition="Exists('appsettings.local.json')" />
+  </ItemGroup>
+</Project>

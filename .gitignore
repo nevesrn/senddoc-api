@@ -1,0 +1,55 @@
+﻿# Build output
+bin/
+bin-build*/
+obj/
+publish/
+publish-*/
+*.zip
+.vs/
+.config/
+*.user
+*.suo
+*.rsuser
+
+# Local/package output
+node_modules/
+npm-debug.log*
+
+# Secrets / environment-specific config
+appsettings.json
+appsettings.*.json
+!appsettings.example.json
+!appsettings.Production.example.json
+*.bak
+*.CERT
+*.pfx
+*.p12
+*.pem
+*.key
+
+# Runtime/log/temp
+logs/
+*.log
+*.tmp
+*.temp
+
+# OS/editor
+.DS_Store
+Thumbs.db
+.vscode/
+
+# Azure/local publish profiles
+Properties/PublishProfiles/
+Properties/ServiceDependencies/
+
+# Generated frontend/static build output inside API
+wwwroot/assets/
+wwwroot/index.html
+
+# Generated certificate/debug artifacts
+wwwroot/resources/cert/*.pdf
+wwwroot/resources/cert/*.png
+wwwroot/resources/cert/*.html
+wwwroot/resources/cert/debug_cert.txt
+wwwroot/resources/cert/last_*
+

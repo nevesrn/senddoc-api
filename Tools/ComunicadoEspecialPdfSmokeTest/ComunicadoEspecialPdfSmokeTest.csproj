@@ -1,0 +1,34 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net9.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Azure.Storage.Blobs" Version="12.24.0" />
+    <PackageReference Include="DinkToPdf" Version="1.0.8" />
+    <PackageReference Include="HtmlRendererCore.PdfSharpCore" Version="1.0.1" />
+    <PackageReference Include="itext7" Version="7.2.5" />
+    <PackageReference Include="Microsoft.Extensions.Configuration" Version="9.0.6" />
+    <PackageReference Include="Microsoft.Extensions.Configuration.Abstractions" Version="9.0.6" />
+    <PackageReference Include="Microsoft.Extensions.Configuration.Binder" Version="9.0.6" />
+    <PackageReference Include="Microsoft.Extensions.Configuration.Json" Version="9.0.6" />
+    <PackageReference Include="Microsoft.Extensions.Configuration.EnvironmentVariables" Version="9.0.6" />
+  </ItemGroup>
+  <ItemGroup>
+    <Compile Include="..\ComunicadoEspecialSequenceWorker\..\..\Services\ComunicadosEspeciaisSequence\ComunicadoEspecialWhatsAppContentHelpers.cs" Link="Sequence\ComunicadoEspecialWhatsAppContentHelpers.cs" />
+    <Compile Include="..\ComunicadoEspecialSequenceWorker\..\..\Services\ComunicadosEspeciaisImport\ComunicadosEspeciaisWhatsAppLetterPdf.cs" Link="Import\ComunicadosEspeciaisWhatsAppLetterPdf.cs" />
+    <Compile Include="..\ComunicadoEspecialSequenceWorker\..\..\Services\ComunicadosEspeciaisImport\ComunicadosEspeciaisPreviewPdfGenerator.cs" Link="Import\ComunicadosEspeciaisPreviewPdfGenerator.cs" />
+    <Compile Include="..\ComunicadoEspecialSequenceWorker\..\..\Services\ComunicadosEspeciaisImport\ComunicadosEspeciaisPdfNativePaths.cs" Link="Import\ComunicadosEspeciaisPdfNativePaths.cs" />
+    <Compile Include="..\ComunicadoEspecialSequenceWorker\..\..\Services\ComunicadosEspeciaisImport\ComunicadosEspeciaisHtmlImageInliner.cs" Link="Import\ComunicadosEspeciaisHtmlImageInliner.cs" />
+    <Compile Include="..\ComunicadoEspecialSequenceWorker\..\..\Services\ComunicadosEspeciaisImport\ComunicadosEspeciaisTemplateHtml.cs" Link="Import\ComunicadosEspeciaisTemplateHtml.cs" />
+    <Compile Include="..\ComunicadoEspecialSequenceWorker\..\..\Services\ComunicadosEspeciaisImport\ComunicadosEspeciaisTemplateUrls.cs" Link="Import\ComunicadosEspeciaisTemplateUrls.cs" />
+    <Compile Include="..\ComunicadoEspecialSequenceWorker\..\..\Services\ICertificateComunicadoNovoService.cs" Link="Services\ICertificateComunicadoNovoService.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <None Include="..\..\appsettings.json" Link="appsettings.json" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\ComunicadoEspecialSequenceWorker\appsettings.local.json" Link="appsettings.local.json" CopyToOutputDirectory="PreserveNewest" Condition="Exists('..\ComunicadoEspecialSequenceWorker\appsettings.local.json')" />
+    <None Include="..\..\wwwroot\tools\wkhtmltox\win64\**\*" Link="wwwroot\tools\wkhtmltox\win64\%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>
