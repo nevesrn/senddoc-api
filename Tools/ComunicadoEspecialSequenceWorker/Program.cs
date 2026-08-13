@@ -37,10 +37,14 @@ sealed class SequenceWorker(
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         log.LogInformation(
-            "[OK] Sequence worker iniciado. PollMinutes={PollMinutes}, DeliveredWaitMinutes={DeliveredWaitMinutes}, DryRun={DryRun}",
+            "[OK] Sequence worker iniciado. PollMinutes={PollMinutes}, DeliveredWaitMinutes={DeliveredWaitMinutes}, DryRun={DryRun}, EvolutionDailyMessageLimit={DailyLimit}, MaxPerCycle={MaxPerCycle}, SendDelaySeconds={Delay}, PriorityLotes=[{Priority}]",
             _opt.PollMinutes,
             _opt.DeliveredWaitMinutes,
-            _opt.DryRun);
+            _opt.DryRun,
+            _opt.EvolutionDailyMessageLimit,
+            _opt.EvolutionMaxSendsPerCycle,
+            _opt.EvolutionSendDelaySeconds,
+            string.Join(",", _opt.WhatsAppPriorityLoteIds ?? Array.Empty<long>()));
 
         while (!stoppingToken.IsCancellationRequested)
         {
@@ -121,8 +125,33 @@ UPDATE r
 
         await ProcessEmailAdvanceAsync(conn, container, joinPrefix, queuePrefix, sqlTable, connStr, ct);
         await ProcessWhatsAppRejectedAsync(conn, ct);
-        await ProcessWhatsAppReadyAsync(conn, ct);
-        await ProcessWhatsAppAcceptedAsync(conn, container, joinPrefix, ct);
+        await ReconcileWhatsAppReadyAlreadySentAsync(conn, ct);
+
+        // Limite diario Evolution (Brasil): prioriza pos-ACEITO, depois consentimentos novos.
+        var dailyBudget = await EvolutionDailyBudget.CreateAsync(conn, _opt.EvolutionDailyMessageLimit, log, ct);
+        var cycleBudget = new EvolutionCycleBudget(_opt.EvolutionMaxSendsPerCycle);
+        await ProcessWhatsAppAcceptedAsync(conn, container, joinPrefix, dailyBudget, cycleBudget, ct);
+        await ProcessWhatsAppReadyAsync(conn, dailyBudget, cycleBudget, ct);
+    }
+
+    /// <summary>
+    /// Corrige Status=WhatsAppReady quando o consentimento ja foi pedido (fica WhatsAppPending).
+    /// </summary>
+    private async Task ReconcileWhatsAppReadyAlreadySentAsync(SqlConnection conn, CancellationToken ct)
+    {
+        var fixedCount = await conn.ExecuteAsync(new CommandDefinition(@"
+UPDATE r
+   SET r.Status = 'WhatsAppPending',
+       r.UpdatedAt = SYSUTCDATETIME()
+  FROM dbo.ComunicadoEspecial_Registro r
+  JOIN dbo.ComunicadoEspecial_WhatsAppFluxo f ON f.RegistroId = r.RegistroId
+ WHERE r.Status = 'WhatsAppReady'
+   AND f.ConsentStatus = 'Pending'
+   AND f.Step = 'consent_requested';",
+            cancellationToken: ct));
+
+        if (fixedCount > 0)
+            log.LogInformation("[OK] {Count} registro(s) WhatsAppReady corrigidos para WhatsAppPending (consent ja enviado).", fixedCount);
     }
 
     private async Task ProcessEmailAdvanceAsync(
@@ -354,11 +383,30 @@ UPDATE dbo.ComunicadoEspecial_Registro
         }
     }
 
-    private async Task ProcessWhatsAppReadyAsync(SqlConnection conn, CancellationToken ct)
+    private async Task ProcessWhatsAppReadyAsync(
+        SqlConnection conn,
+        EvolutionDailyBudget dailyBudget,
+        EvolutionCycleBudget cycleBudget,
+        CancellationToken ct)
     {
+        const int consentMessageCost = 1;
+
+        if (!dailyBudget.HasRoom(consentMessageCost) || !cycleBudget.HasRoom(consentMessageCost))
+        {
+            log.LogWarning(
+                "[WARN] Sem margem para consentimento (diario {Used}/{Limit}, ciclo {CycleUsed}/{CycleLimit}). Adiado.",
+                dailyBudget.Used,
+                dailyBudget.Limit,
+                cycleBudget.Used,
+                cycleBudget.Limit);
+            return;
+        }
+
+        var priorityLotes = _opt.WhatsAppPriorityLoteIds ?? Array.Empty<long>();
         var ready = (await conn.QueryAsync<WhatsAppReadyCandidate>(new CommandDefinition(@"
 SELECT
     r.RegistroId,
+    r.LoteId,
     r.Codigo,
     r.Email,
     r.Email2,
@@ -371,8 +419,16 @@ SELECT
 FROM dbo.ComunicadoEspecial_Registro r WITH (NOLOCK)
 WHERE r.ContactSequenceStatus = 'Active'
   AND r.Status = @WhatsAppReady
-  AND r.CurrentContactStep >= 4;",
-            new { WhatsAppReady = ComunicadoEspecialContactSequence.StatusWhatsAppReady },
+  AND r.CurrentContactStep >= 4
+ORDER BY
+    CASE WHEN r.LoteId IN @PriorityLoteIds THEN 0 ELSE 1 END,
+    ISNULL(r.LastEventAt, r.CreatedAt) ASC,
+    r.RegistroId ASC;",
+            new
+            {
+                WhatsAppReady = ComunicadoEspecialContactSequence.StatusWhatsAppReady,
+                PriorityLoteIds = priorityLotes.Length > 0 ? priorityLotes : new long[] { -1 }
+            },
             cancellationToken: ct))).ToList();
 
         if (ready.Count == 0)
@@ -381,6 +437,15 @@ WHERE r.ContactSequenceStatus = 'Active'
             return;
         }
 
+        var priorityCount = priorityLotes.Length == 0
+            ? 0
+            : ready.Count(x => priorityLotes.Contains(x.LoteId));
+        log.LogInformation(
+            "[OK] {Count} WhatsAppReady na fila ({PriorityCount} prioritario(s) lotes [{Priority}]).",
+            ready.Count,
+            priorityCount,
+            string.Join(",", priorityLotes));
+
         var health = await ComunicadoEspecialWhatsAppHealthCheck.CheckAsync(cfg, ct);
         if (!health.IsHealthy)
         {
@@ -388,9 +453,19 @@ WHERE r.ContactSequenceStatus = 'Active'
             return;
         }
 
+        var sent = 0;
+        var skippedLimit = 0;
+        var delaySeconds = Math.Max(0, _opt.EvolutionSendDelaySeconds);
+
         foreach (var item in ready)
         {
             ct.ThrowIfCancellationRequested();
+
+            if (!dailyBudget.HasRoom(consentMessageCost) || !cycleBudget.HasRoom(consentMessageCost))
+            {
+                skippedLimit = ready.Count - sent;
+                break;
+            }
 
             var telefone = ComunicadoEspecialContactSequence.GetValueAtStep(
                 item.CurrentContactStep,
@@ -408,12 +483,27 @@ WHERE r.ContactSequenceStatus = 'Active'
 
             if (_opt.DryRun)
             {
-                log.LogInformation("[DryRun] RegistroId={RegistroId} enviaria consentimento para {Telefone}.", item.RegistroId, telefone);
+                log.LogInformation(
+                    "[DryRun] LoteId={LoteId} RegistroId={RegistroId} enviaria consentimento para {Telefone}.",
+                    item.LoteId,
+                    item.RegistroId,
+                    telefone);
+                dailyBudget.Consume(consentMessageCost);
+                cycleBudget.Consume(consentMessageCost);
+                sent++;
                 continue;
             }
 
             try
             {
+                if (sent > 0 && delaySeconds > 0)
+                {
+                    log.LogInformation(
+                        "[OK] Aguardando {Delay}s antes do proximo envio WhatsApp (espacamento).",
+                        delaySeconds);
+                    await Task.Delay(TimeSpan.FromSeconds(delaySeconds), ct);
+                }
+
                 await ComunicadoEspecialWhatsAppConsentSender.SendConsentAsync(
                     conn,
                     cfg,
@@ -424,12 +514,35 @@ WHERE r.ContactSequenceStatus = 'Active'
                     item.XIdMessage,
                     ct);
 
-                log.LogInformation("[OK] RegistroId={RegistroId} consentimento WhatsApp enviado ({Telefone}).", item.RegistroId, telefone);
+                dailyBudget.Consume(consentMessageCost);
+                cycleBudget.Consume(consentMessageCost);
+                sent++;
+                log.LogInformation(
+                    "[OK] LoteId={LoteId} RegistroId={RegistroId} consentimento WhatsApp enviado ({Telefone}). Diario {Used}/{Limit}, ciclo {CycleUsed}/{CycleLimit}.",
+                    item.LoteId,
+                    item.RegistroId,
+                    telefone,
+                    dailyBudget.Used,
+                    dailyBudget.Limit,
+                    cycleBudget.Used,
+                    cycleBudget.Limit);
             }
             catch (Exception ex)
             {
                 log.LogError(ex, "[ERRO] Falha ao enviar consentimento RegistroId={RegistroId}.", item.RegistroId);
             }
+        }
+
+        if (skippedLimit > 0)
+        {
+            log.LogWarning(
+                "[WARN] Limite diario/ciclo: {Sent} consentimento(s) neste ciclo; {Skipped} restantes aguardam (diario {Used}/{Limit}, ciclo {CycleUsed}/{CycleLimit}).",
+                sent,
+                skippedLimit,
+                dailyBudget.Used,
+                dailyBudget.Limit,
+                cycleBudget.Used,
+                cycleBudget.Limit);
         }
     }
 
@@ -437,14 +550,33 @@ WHERE r.ContactSequenceStatus = 'Active'
         SqlConnection conn,
         BlobContainerClient container,
         string joinPrefix,
+        EvolutionDailyBudget dailyBudget,
+        EvolutionCycleBudget cycleBudget,
         CancellationToken ct)
     {
         if (!cfg.GetValue("ComunicadosEspeciaisSequence:PostConsentEnabled", true))
             return;
 
+        // privacy + details + PDF (reserva maxima por destinatario)
+        const int postConsentMessageCost = 3;
+
+        if (!dailyBudget.HasRoom(postConsentMessageCost) || !cycleBudget.HasRoom(1))
+        {
+            log.LogWarning(
+                "[WARN] Sem margem para pos-consentimento (diario {Used}/{Limit}, ciclo {CycleUsed}/{CycleLimit}; precisa {Cost}).",
+                dailyBudget.Used,
+                dailyBudget.Limit,
+                cycleBudget.Used,
+                cycleBudget.Limit,
+                postConsentMessageCost);
+            return;
+        }
+
+        var priorityLotes = _opt.WhatsAppPriorityLoteIds ?? Array.Empty<long>();
         var accepted = (await conn.QueryAsync<WhatsAppAcceptedCandidate>(new CommandDefinition(@"
 SELECT
     r.RegistroId,
+    r.LoteId,
     r.Codigo,
     r.NomeOperadora,
     r.XIdMessage,
@@ -453,7 +585,12 @@ FROM dbo.ComunicadoEspecial_Registro r WITH (NOLOCK)
 JOIN dbo.ComunicadoEspecial_WhatsAppFluxo f WITH (NOLOCK) ON f.RegistroId = r.RegistroId
 WHERE r.ContactSequenceStatus = 'Active'
   AND f.ConsentStatus = 'Accepted'
-  AND f.Step = 'accepted';",
+  AND f.Step = 'accepted'
+ORDER BY
+    CASE WHEN r.LoteId IN @PriorityLoteIds THEN 0 ELSE 1 END,
+    ISNULL(f.AcceptedAt, f.UpdatedAt) ASC,
+    r.RegistroId ASC;",
+            new { PriorityLoteIds = priorityLotes.Length > 0 ? priorityLotes : new long[] { -1 } },
             cancellationToken: ct))).ToList();
 
         if (accepted.Count == 0)
@@ -469,9 +606,19 @@ WHERE r.ContactSequenceStatus = 'Active'
             return;
         }
 
+        var sent = 0;
+        var skippedLimit = 0;
+        var delaySeconds = Math.Max(0, _opt.EvolutionSendDelaySeconds);
+
         foreach (var item in accepted)
         {
             ct.ThrowIfCancellationRequested();
+
+            if (!dailyBudget.HasRoom(postConsentMessageCost) || !cycleBudget.HasRoom(1))
+            {
+                skippedLimit = accepted.Count - sent;
+                break;
+            }
 
             if (string.IsNullOrWhiteSpace(item.TelefoneWhatsapp))
             {
@@ -481,12 +628,23 @@ WHERE r.ContactSequenceStatus = 'Active'
 
             if (_opt.DryRun)
             {
-                log.LogInformation("[DryRun] RegistroId={RegistroId} enviaria pos-consentimento (PDF).", item.RegistroId);
+                log.LogInformation("[DryRun] LoteId={LoteId} RegistroId={RegistroId} enviaria pos-consentimento (PDF).", item.LoteId, item.RegistroId);
+                dailyBudget.Consume(postConsentMessageCost);
+                cycleBudget.Consume(1);
+                sent++;
                 continue;
             }
 
             try
             {
+                if (sent > 0 && delaySeconds > 0)
+                {
+                    log.LogInformation(
+                        "[OK] Aguardando {Delay}s antes do proximo pos-consentimento (espacamento).",
+                        delaySeconds);
+                    await Task.Delay(TimeSpan.FromSeconds(delaySeconds), ct);
+                }
+
                 await ComunicadoEspecialWhatsAppPostConsentSender.SendPostConsentAsync(
                     conn,
                     cfg,
@@ -499,12 +657,33 @@ WHERE r.ContactSequenceStatus = 'Active'
                     item.XIdMessage,
                     ct);
 
-                log.LogInformation("[OK] RegistroId={RegistroId} pos-consentimento WhatsApp concluido.", item.RegistroId);
+                dailyBudget.Consume(postConsentMessageCost);
+                cycleBudget.Consume(1);
+                sent++;
+                log.LogInformation(
+                    "[OK] LoteId={LoteId} RegistroId={RegistroId} pos-consentimento WhatsApp concluido. Diario {Used}/{Limit}, ciclo {CycleUsed}/{CycleLimit}.",
+                    item.LoteId,
+                    item.RegistroId,
+                    dailyBudget.Used,
+                    dailyBudget.Limit,
+                    cycleBudget.Used,
+                    cycleBudget.Limit);
             }
             catch (Exception ex)
             {
                 log.LogError(ex, "[ERRO] Falha pos-consentimento RegistroId={RegistroId}.", item.RegistroId);
             }
+        }
+
+        if (skippedLimit > 0)
+        {
+            log.LogWarning(
+                "[WARN] Limite diario/ciclo: {Skipped} pos-consentimento(s) adiados (diario {Used}/{Limit}, ciclo {CycleUsed}/{CycleLimit}).",
+                skippedLimit,
+                dailyBudget.Used,
+                dailyBudget.Limit,
+                cycleBudget.Used,
+                cycleBudget.Limit);
         }
     }
 
@@ -672,6 +851,111 @@ sealed class SequenceWorkerOptions
     public string? QueueDestPrefix { get; set; }
     public string? QueueSqlTable { get; set; }
     public bool DryRun { get; set; }
+
+    /// <summary>
+    /// Maximo de mensagens Evolution por dia (horario Brasil). 0 = sem limite.
+    /// Conta eventos: consentimento + privacy/details/letter. Padrao 30.
+    /// </summary>
+    public int EvolutionDailyMessageLimit { get; set; } = 30;
+
+    /// <summary>Maximo de envios (consent=1; pos-ACEITO conta 1 destinatario) por ciclo do worker. 0 = sem teto por ciclo.</summary>
+    public int EvolutionMaxSendsPerCycle { get; set; } = 2;
+
+    /// <summary>Espera entre envios no mesmo ciclo (segundos). 0 = sem espera.</summary>
+    public int EvolutionSendDelaySeconds { get; set; } = 120;
+
+    /// <summary>Lotes com prioridade no WhatsApp (ex.: 250).</summary>
+    public long[] WhatsAppPriorityLoteIds { get; set; } = Array.Empty<long>();
+}
+
+/// <summary>Teto de envios por ciclo do worker (espacamento ao longo do dia).</summary>
+sealed class EvolutionCycleBudget
+{
+    public EvolutionCycleBudget(int limit)
+    {
+        Limit = limit;
+        Used = 0;
+    }
+
+    public int Limit { get; }
+    public int Used { get; private set; }
+    public bool IsUnlimited => Limit <= 0;
+    public int Remaining => IsUnlimited ? int.MaxValue : Math.Max(0, Limit - Used);
+    public bool HasRoom(int cost) => IsUnlimited || Remaining >= cost;
+
+    public void Consume(int cost)
+    {
+        if (IsUnlimited || cost <= 0)
+            return;
+        Used += cost;
+    }
+}
+
+/// <summary>Orcamento diario compartilhado de mensagens Evolution (UTC-3).</summary>
+sealed class EvolutionDailyBudget
+{
+    private EvolutionDailyBudget(int limit, int used)
+    {
+        Limit = limit;
+        Used = used;
+    }
+
+    public int Limit { get; }
+    public int Used { get; private set; }
+    public bool IsUnlimited => Limit <= 0;
+    public int Remaining => IsUnlimited ? int.MaxValue : Math.Max(0, Limit - Used);
+
+    public bool HasRoom(int cost) => IsUnlimited || Remaining >= cost;
+
+    public void Consume(int cost)
+    {
+        if (IsUnlimited || cost <= 0)
+            return;
+        Used += cost;
+    }
+
+    public static async Task<EvolutionDailyBudget> CreateAsync(
+        SqlConnection conn,
+        int limit,
+        ILogger log,
+        CancellationToken ct)
+    {
+        if (limit <= 0)
+        {
+            log.LogInformation("[OK] Limite diario Evolution desativado (EvolutionDailyMessageLimit=0).");
+            return new EvolutionDailyBudget(0, 0);
+        }
+
+        var dayStartUtc = GetBrazilDayStartUtc();
+        var used = await conn.ExecuteScalarAsync<int>(new CommandDefinition(@"
+SELECT COUNT(1)
+FROM dbo.ComunicadoEspecial_Evento WITH (NOLOCK)
+WHERE EventAt >= @DayStartUtc
+  AND EventType IN (
+      'whatsapp_consent_requested',
+      'whatsapp_privacy_sent',
+      'whatsapp_details_sent',
+      'whatsapp_letter_sent'
+  );",
+            new { DayStartUtc = dayStartUtc },
+            cancellationToken: ct));
+
+        log.LogInformation(
+            "[OK] Orcamento diario Evolution (Brasil): {Used}/{Limit} (desde {DayStartUtc:u} UTC).",
+            used,
+            limit,
+            dayStartUtc);
+
+        return new EvolutionDailyBudget(limit, used);
+    }
+
+    /// <summary>Inicio do dia civil em America/Sao_Paulo (UTC-3 fixo) convertido para UTC.</summary>
+    internal static DateTime GetBrazilDayStartUtc()
+    {
+        var brazilNow = DateTime.UtcNow.AddHours(-3);
+        var dayStartBrazil = brazilNow.Date;
+        return DateTime.SpecifyKind(dayStartBrazil.AddHours(3), DateTimeKind.Utc);
+    }
 }
 
 sealed class SequenceCandidate
@@ -691,6 +975,7 @@ sealed class SequenceCandidate
 class WhatsAppReadyCandidate
 {
     public long RegistroId { get; init; }
+    public long LoteId { get; init; }
     public string Codigo { get; init; } = "";
     public string? Email { get; init; }
     public string? Email2 { get; init; }
@@ -707,6 +992,7 @@ sealed class WhatsAppRejectedCandidate : WhatsAppReadyCandidate;
 sealed class WhatsAppAcceptedCandidate
 {
     public long RegistroId { get; init; }
+    public long LoteId { get; init; }
     public string Codigo { get; init; } = "";
     public string? NomeOperadora { get; init; }
     public string? XIdMessage { get; init; }

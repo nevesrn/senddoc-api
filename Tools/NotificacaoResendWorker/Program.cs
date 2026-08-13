@@ -49,14 +49,15 @@ sealed class ResendWorker(
 {
     private readonly NotificacaoResendOptions _opt = options.Value;
 
-    // Status 0/12-14 com Email_Comunicado Sent: webhook nao gravou 11 (processed), mas o 1o envio ocorreu.
+    // Status 0 + Email_Comunicado Sent: webhook nao gravou 11 (processed), mas o 1o envio ocorreu.
+    // Nunca reenviar 12/13/14 (entregue/abriu/clicou).
     private const string ResendEligibleEmailFilter = @"
 (
     e.StatusEnvio IN (11, 21, 22, 23, 27, 28)
-    OR (e.StatusEnvio IN (0, 12, 13, 14) AND ec.Status = 'Sent')
+    OR (e.StatusEnvio = 0 AND ec.Status = 'Sent')
 )";
 
-    private const string ResendUpdatableStatusFilter = "(0, 11, 12, 13, 14, 21, 22, 23, 27, 28)";
+    private const string ResendUpdatableStatusFilter = "(0, 11, 21, 22, 23, 27, 28)";
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -148,6 +149,10 @@ sealed class ResendWorker(
         var recovered = await RecoverLegacyBounceSkippedItemsAsync(conn, ct);
         if (recovered > 0)
             log.LogInformation("{Count} item(ns) BounceSuppressed reabertos para reclassificacao.", recovered);
+
+        var closedDelivered = await CloseAlreadyDeliveredResendItemsAsync(conn, ct);
+        if (closedDelivered > 0)
+            log.LogInformation("{Count} item(ns) de reenvio encerrados por ja entregues (12/13/14).", closedDelivered);
 
         var created = await CreateEligibleBatchesAsync(conn);
         if (created > 0)
@@ -354,6 +359,29 @@ UPDATE dbo.Notificacao_Resend_Batch
             return;
         }
 
+        var currentStatus = await conn.ExecuteScalarAsync<int?>(new CommandDefinition(@"
+SELECT TOP 1 e.StatusEnvio
+FROM dbo.Emails e WITH (NOLOCK)
+WHERE e.X_Id_Message = @XIdMessage
+  AND e.dtVencimento = @DtVencimento;",
+            new { XIdMessage = item.X_Id_Message, item.DtVencimento },
+            commandTimeout: 60,
+            cancellationToken: ct));
+
+        if (currentStatus is 12 or 13 or 14)
+        {
+            await MarkItemAsync(
+                conn,
+                item.ItemId,
+                "Skipped",
+                "AlreadyDelivered",
+                $"StatusEnvio={currentStatus}; notificacao ja entregue.",
+                null,
+                null,
+                ct);
+            return;
+        }
+
         var sg = await sendGrid.CheckAsync(normalizedEmail, _opt.RemoveSendGridBlocks, _opt.RemoveTemporaryBounces, ct);
         if (!sg.CanResend)
         {
@@ -423,14 +451,37 @@ UPDATE dbo.Emails
 
             if (updated == 0)
             {
+                var liveStatus = await conn.ExecuteScalarAsync<int?>(new CommandDefinition(@"
+SELECT TOP 1 StatusEnvio
+FROM dbo.Emails WITH (NOLOCK)
+WHERE X_Id_Message = @XIdMessage
+  AND dtVencimento = @DtVencimento;",
+                    new { XIdMessage = item.X_Id_Message, item.DtVencimento },
+                    transaction: tx,
+                    commandTimeout: 120,
+                    cancellationToken: ct));
+
+                var skipAction = liveStatus is 12 or 13 or 14 ? "AlreadyDelivered" : sg.Action;
+                var skipReason = liveStatus is 12 or 13 or 14
+                    ? $"StatusEnvio={liveStatus}; notificacao ja entregue."
+                    : "Status changed before queue insert.";
+
                 await conn.ExecuteAsync(new CommandDefinition(@"
 UPDATE dbo.Notificacao_Resend_Item
    SET Status = 'Skipped',
        SendGridAction = @Action,
-       SendGridReason = 'Status changed before queue insert.',
+       SendGridReason = @Reason,
+       FinalStatus = COALESCE(@FinalStatus, FinalStatus),
+       StatusCurrent = COALESCE(@FinalStatus, StatusCurrent),
        UpdatedAt = SYSUTCDATETIME()
  WHERE ItemId = @ItemId;",
-                    new { item.ItemId, sg.Action },
+                    new
+                    {
+                        item.ItemId,
+                        Action = skipAction,
+                        Reason = skipReason,
+                        FinalStatus = liveStatus
+                    },
                     transaction: tx,
                     commandTimeout: 120,
                     cancellationToken: ct));
@@ -517,8 +568,28 @@ UPDATE dbo.Notificacao_Resend_Item
             cancellationToken: ct));
     }
 
+    private static Task<int> CloseAlreadyDeliveredResendItemsAsync(SqlConnection conn, CancellationToken ct)
+    {
+        return conn.ExecuteAsync(new CommandDefinition(@"
+UPDATE i
+   SET Status = 'Skipped',
+       SendGridAction = 'AlreadyDelivered',
+       SendGridReason = 'StatusEnvio entregue/aberto/clicou; reenvio nao aplicavel.',
+       FinalStatus = e.StatusEnvio,
+       StatusCurrent = e.StatusEnvio,
+       UpdatedAt = SYSUTCDATETIME()
+FROM dbo.Notificacao_Resend_Item i
+JOIN dbo.Emails e ON e.X_Id_Message = i.X_Id_Message AND e.dtVencimento = i.dtVencimento
+WHERE i.Status IN ('Pending', 'Queued')
+  AND e.StatusEnvio IN (12, 13, 14);",
+            commandTimeout: 120,
+            cancellationToken: ct));
+    }
+
     private async Task RefreshIn11ReadinessAsync(SqlConnection conn, CancellationToken ct)
     {
+        await CloseAlreadyDeliveredResendItemsAsync(conn, ct);
+
         await conn.ExecuteAsync(new CommandDefinition(@"
 UPDATE i
    SET FinalStatus = e.StatusEnvio,

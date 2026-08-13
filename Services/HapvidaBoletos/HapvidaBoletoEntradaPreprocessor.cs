@@ -174,7 +174,7 @@ public sealed class HapvidaBoletoEntradaPreprocessor : IHapvidaBoletoEntradaPrep
             {
                 var acerto = HapvidaBoletoFormatHelpers.AcertaCep(cep);
                 if (HapvidaBoletoFormatHelpers.ValidaCep(acerto))
-                    _monta.Append(VbMid(txt, 1, 184)).Append(acerto).Append(VbMid(txt, 194, 63)).Append("\r\n");
+                    _monta.Append(VbMid(txt, 1, 184)).Append(acerto).Append(VbMid(txt, 194)).Append("\r\n");
                 else
                     _monta.Append(txt).Append("\r\n");
             }

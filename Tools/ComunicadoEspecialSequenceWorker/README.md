@@ -52,3 +52,7 @@ nssm start SendDocComunicadoEspecialSequenceWorker
 | `ComunicadosEspeciaisSequence:PollMinutes` | Intervalo entre ciclos (padrao 15) |
 | `ComunicadosEspeciaisSequence:DeliveredWaitMinutes` | Espera apos delivered antes do proximo e-mail (padrao 120) |
 | `ComunicadosEspeciaisSequence:DryRun` | Apenas log, sem enviar |
+| `ComunicadosEspeciaisSequence:EvolutionDailyMessageLimit` | Max mensagens Evolution/dia (Brasil UTC-3). Padrao **30**. `0` = sem limite. Conta consentimento + privacy/details/letter. Pos-ACEITO tem prioridade; cada carta reserva 3. |
+| `ComunicadosEspeciaisSequence:EvolutionMaxSendsPerCycle` | Max envios por ciclo (padrao **2**) para espacar ao longo do dia |
+| `ComunicadosEspeciaisSequence:EvolutionSendDelaySeconds` | Espera entre envios no mesmo ciclo (padrao **120**) |
+| `ComunicadosEspeciaisSequence:WhatsAppPriorityLoteIds` | Lotes prioritarios no WA (ex.: `[250]`) |

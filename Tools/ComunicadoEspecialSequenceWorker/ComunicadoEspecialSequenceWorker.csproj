@@ -29,6 +29,7 @@
     <Compile Include="..\..\Services\ComunicadosEspeciaisSequence\ComunicadoEspecialWhatsAppEvolutionClient.cs" Link="Sequence\ComunicadoEspecialWhatsAppEvolutionClient.cs" />
     <Compile Include="..\..\Services\ComunicadosEspeciaisSequence\ComunicadoEvolutionSendResult.cs" Link="Sequence\ComunicadoEvolutionSendResult.cs" />
     <Compile Include="..\..\Services\CertificateStoragePaths.cs" Link="Services\CertificateStoragePaths.cs" />
+    <Compile Include="..\..\Services\CertificatePdfSupport.cs" Link="Services\CertificatePdfSupport.cs" />
     <Compile Include="..\..\Services\ICertificateComunicadoNovoService.cs" Link="Services\ICertificateComunicadoNovoService.cs" />
     <Compile Include="..\..\Services\ComunicadosEspeciaisImport\ComunicadosEspeciaisWhatsAppLetterPdf.cs" Link="Import\ComunicadosEspeciaisWhatsAppLetterPdf.cs" />
     <Compile Include="..\..\Services\ComunicadosEspeciaisImport\ComunicadosEspeciaisPreviewPdfGenerator.cs" Link="Import\ComunicadosEspeciaisPreviewPdfGenerator.cs" />

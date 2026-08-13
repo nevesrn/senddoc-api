@@ -155,12 +155,16 @@ BEGIN
                 COALESCE(r.ResendQueued, 0) AS ResendQueued,
                 COALESCE(r.ResendSkipped, 0) AS ResendSkipped,
                 CASE
-                    WHEN b.Status = N'In11Generated' THEN 1
-                    WHEN ISNULL(b.Status, N'') = N''
+                    WHEN LTRIM(RTRIM(ea.Arquivo_Nome)) LIKE N'%\_EMAIL.TXT' ESCAPE N'\'
                      AND a.Total > 0
-                     AND a.Sucesso >= a.Total
+                     AND a.Total = a.Sucesso + a.Insucesso + a.Processado
                      AND a.Insucesso = 0
-                     AND a.Resend = 0 THEN 1
+                     AND a.Resend = 0
+                     AND a.Sucesso >= a.Total
+                    THEN 1
+                    WHEN LTRIM(RTRIM(ea.Arquivo_Nome)) NOT LIKE N'%\_EMAIL.TXT' ESCAPE N'\'
+                     AND b.Status = N'In11Generated'
+                    THEN 1
                     ELSE 0
                 END AS IsProcessed
             FROM EmailAgg a

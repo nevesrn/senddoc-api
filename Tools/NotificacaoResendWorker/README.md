@@ -5,7 +5,7 @@ Worker para reenvio controlado de notificacoes tipo `N`.
 ## Fluxo
 
 1. Cria lote em `Notificacao_Resend_Batch` para arquivos com notificacoes elegiveis depois de 24h do primeiro envio (`Email_Comunicado.SentAt` quando disponivel; senao `Emails.dtEnvio`).
-2. Cria itens em `Notificacao_Resend_Item` para status `11, 21, 22, 23, 27, 28`, ou para `0, 12, 13, 14` quando ja existe `Email_Comunicado` com `Status='Sent'` (cobre gap de webhook que nao gravou status 11).
+2. Cria itens em `Notificacao_Resend_Item` para status `11, 21, 22, 23, 27, 28`, ou para `0` quando ja existe `Email_Comunicado` com `Status='Sent'` (cobre gap de webhook que nao gravou status 11). **Nao reenvia** `12`, `13` ou `14` (entregue/abriu/clicou).
 3. Consulta supressoes do SendGrid por e-mail.
 4. Remove apenas `block` quando `RemoveSendGridBlocks = true`.
 5. Busca o detalhe do `bounce`; remove e reenvia somente quando parecer temporario.
