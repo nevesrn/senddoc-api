@@ -77,8 +77,9 @@ VALUES
             : ComunicadosEspeciaisTemplateApelido.NormalizeApelido(tipo)
                 ?? ComunicadosEspeciaisImportValidator.NormalizeTipo(tipo);
 
-        var rows = await cn.QueryAsync<ComunicadoEspecialTemplateListItemDto>(new CommandDefinition(@"
-SELECT TemplateId, Nome, Tipo, Subject, IsActive, Version, UpdatedBy, UpdatedAt
+        var usaTimestampSelect = await TimestampSelectSqlAsync(cn, ct);
+        var rows = await cn.QueryAsync<ComunicadoEspecialTemplateListItemDto>(new CommandDefinition($@"
+SELECT TemplateId, Nome, Tipo, Subject, IsActive, {usaTimestampSelect}, Version, UpdatedBy, UpdatedAt
 FROM dbo.ComunicadoEspecial_Template
 WHERE (@Tipo IS NULL OR Tipo = @Tipo)
 ORDER BY Tipo, IsActive DESC, UpdatedAt DESC, CreatedAt DESC;",
@@ -91,8 +92,9 @@ ORDER BY Tipo, IsActive DESC, UpdatedAt DESC, CreatedAt DESC;",
     {
         await EnsureSeededAsync(ct);
         await using var cn = new SqlConnection(_connectionString);
-        var row = await cn.QueryFirstOrDefaultAsync<TemplateRow>(new CommandDefinition(@"
-SELECT TemplateId, Nome, Tipo, HtmlBody, Subject, IsActive, Version, LegacyFileName,
+        var usaTimestampSelect = await TimestampSelectSqlAsync(cn, ct);
+        var row = await cn.QueryFirstOrDefaultAsync<TemplateRow>(new CommandDefinition($@"
+SELECT TemplateId, Nome, Tipo, HtmlBody, Subject, IsActive, {usaTimestampSelect}, Version, LegacyFileName,
        CreatedBy, CreatedAt, UpdatedBy, UpdatedAt
 FROM dbo.ComunicadoEspecial_Template
 WHERE TemplateId = @TemplateId;",
@@ -112,8 +114,9 @@ WHERE TemplateId = @TemplateId;",
         await EnsureSeededAsync(ct);
 
         await using var cn = new SqlConnection(_connectionString);
-        var row = await cn.QueryFirstOrDefaultAsync<TemplateRow>(new CommandDefinition(@"
-SELECT TOP (1) TemplateId, Nome, Tipo, HtmlBody, Subject, IsActive, Version, LegacyFileName,
+        var usaTimestampSelect = await TimestampSelectSqlAsync(cn, ct);
+        var row = await cn.QueryFirstOrDefaultAsync<TemplateRow>(new CommandDefinition($@"
+SELECT TOP (1) TemplateId, Nome, Tipo, HtmlBody, Subject, IsActive, {usaTimestampSelect}, Version, LegacyFileName,
        CreatedBy, CreatedAt, UpdatedBy, UpdatedAt
 FROM dbo.ComunicadoEspecial_Template
 WHERE Tipo = @Tipo AND IsActive = 1
@@ -132,6 +135,7 @@ ORDER BY UpdatedAt DESC, CreatedAt DESC;",
                 ComunicadosEspeciaisTemplateHtml.ReadLegacyFile(_resourcePath, seed.FileName),
                 seed.Subject,
                 1,
+                true,
                 ComunicadosEspeciaisTemplateVariableDefaults.LegacyForTipo(apelido));
         }
 
@@ -143,7 +147,8 @@ ORDER BY UpdatedAt DESC, CreatedAt DESC;",
                 : ComunicadosEspeciaisTemplateVariableDefaults.LegacyForTipo(apelido);
         }
 
-        return new ComunicadoEspecialActiveTemplateDto(row.TemplateId, row.Tipo, row.HtmlBody, row.Subject, row.Version, variables);
+        return new ComunicadoEspecialActiveTemplateDto(
+            row.TemplateId, row.Tipo, row.HtmlBody, row.Subject, row.Version, row.UsaTimestamp, variables);
     }
 
     public async Task<ComunicadoEspecialTemplateDto> CreateAsync(
@@ -156,10 +161,15 @@ ORDER BY UpdatedAt DESC, CreatedAt DESC;",
 
         var id = Guid.NewGuid();
         var variables = NormalizeVariables(request.Variables, apelido);
+        var usaTimestamp = request.UsaTimestamp ?? true;
 
         await using var cn = new SqlConnection(_connectionString);
         await cn.OpenAsync(ct);
         await using var tx = await cn.BeginTransactionAsync(ct);
+        var hasUsaTimestamp = await HasUsaTimestampColumnAsync(cn, ct, (SqlTransaction)tx);
+        if (!hasUsaTimestamp && request.UsaTimestamp == false)
+            throw new InvalidOperationException(
+                "Para desligar o carimbo, execute sql/2026-09-11_comunicadoespecial_template_usa_timestamp.sql e recarregue a API.");
 
         if (request.Activate)
         {
@@ -170,11 +180,11 @@ ORDER BY UpdatedAt DESC, CreatedAt DESC;",
                 cancellationToken: ct));
         }
 
-        await cn.ExecuteAsync(new CommandDefinition(@"
+        await cn.ExecuteAsync(new CommandDefinition($@"
 INSERT INTO dbo.ComunicadoEspecial_Template
-    (TemplateId, Nome, Tipo, HtmlBody, Subject, IsActive, Version, CreatedBy, UpdatedAt, UpdatedBy)
+    (TemplateId, Nome, Tipo, HtmlBody, Subject, IsActive{(hasUsaTimestamp ? ", UsaTimestamp" : "")}, Version, CreatedBy, UpdatedAt, UpdatedBy)
 VALUES
-    (@TemplateId, @Nome, @Tipo, @HtmlBody, @Subject, @IsActive, 1, @CreatedBy, SYSUTCDATETIME(), @CreatedBy);",
+    (@TemplateId, @Nome, @Tipo, @HtmlBody, @Subject, @IsActive{(hasUsaTimestamp ? ", @UsaTimestamp" : "")}, 1, @CreatedBy, SYSUTCDATETIME(), @CreatedBy);",
             new
             {
                 TemplateId = id,
@@ -183,6 +193,7 @@ VALUES
                 HtmlBody = request.HtmlBody,
                 Subject = string.IsNullOrWhiteSpace(request.Subject) ? null : request.Subject.Trim(),
                 IsActive = request.Activate,
+                UsaTimestamp = usaTimestamp,
                 CreatedBy = user
             },
             transaction: tx,
@@ -203,8 +214,9 @@ VALUES
         await cn.OpenAsync(ct);
         await using var tx = await cn.BeginTransactionAsync(ct);
 
-        var current = await cn.QueryFirstOrDefaultAsync<TemplateRow>(new CommandDefinition(@"
-SELECT TemplateId, Nome, Tipo, HtmlBody, Subject, IsActive, Version, LegacyFileName,
+        var usaTimestampSelect = await TimestampSelectSqlAsync(cn, ct, (SqlTransaction)tx);
+        var current = await cn.QueryFirstOrDefaultAsync<TemplateRow>(new CommandDefinition($@"
+SELECT TemplateId, Nome, Tipo, HtmlBody, Subject, IsActive, {usaTimestampSelect}, Version, LegacyFileName,
        CreatedBy, CreatedAt, UpdatedBy, UpdatedAt
 FROM dbo.ComunicadoEspecial_Template
 WHERE TemplateId = @TemplateId;",
@@ -220,6 +232,11 @@ WHERE TemplateId = @TemplateId;",
         ValidateSaveRequest(request, apelido, isLegacy);
 
         var variables = NormalizeVariables(request.Variables, apelido);
+        var usaTimestamp = request.UsaTimestamp ?? true;
+        var hasUsaTimestamp = await HasUsaTimestampColumnAsync(cn, ct, (SqlTransaction)tx);
+        if (!hasUsaTimestamp && request.UsaTimestamp == false)
+            throw new InvalidOperationException(
+                "Para desligar o carimbo, execute sql/2026-09-11_comunicadoespecial_template_usa_timestamp.sql e recarregue a API.");
         var subjectValue = isLegacy
             ? current.Subject
             : string.IsNullOrWhiteSpace(request.Subject) ? null : request.Subject.Trim();
@@ -233,12 +250,13 @@ WHERE TemplateId = @TemplateId;",
                 cancellationToken: ct));
         }
 
-        await cn.ExecuteAsync(new CommandDefinition(@"
+        await cn.ExecuteAsync(new CommandDefinition($@"
 UPDATE dbo.ComunicadoEspecial_Template
 SET Nome = @Nome,
     HtmlBody = @HtmlBody,
     Subject = @Subject,
     IsActive = CASE WHEN @Activate = 1 THEN 1 ELSE IsActive END,
+    {(hasUsaTimestamp ? "UsaTimestamp = @UsaTimestamp," : "")}
     Version = Version + 1,
     UpdatedBy = @UpdatedBy,
     UpdatedAt = SYSUTCDATETIME()
@@ -250,6 +268,7 @@ WHERE TemplateId = @TemplateId;",
                 HtmlBody = request.HtmlBody,
                 Subject = subjectValue,
                 Activate = request.Activate ? 1 : 0,
+                UsaTimestamp = usaTimestamp,
                 UpdatedBy = user
             },
             transaction: tx,
@@ -527,6 +546,26 @@ WHERE t.Tipo = 'INADIMPLENCIA'
             cancellationToken: ct));
     }
 
+    private static async Task<bool> HasUsaTimestampColumnAsync(
+        SqlConnection cn,
+        CancellationToken ct,
+        SqlTransaction? tx = null)
+    {
+        var length = await cn.ExecuteScalarAsync<int?>(new CommandDefinition(
+            "SELECT COL_LENGTH('dbo.ComunicadoEspecial_Template', 'UsaTimestamp');",
+            transaction: tx,
+            cancellationToken: ct));
+        return length is > 0;
+    }
+
+    private static async Task<string> TimestampSelectSqlAsync(
+        SqlConnection cn,
+        CancellationToken ct,
+        SqlTransaction? tx = null) =>
+        await HasUsaTimestampColumnAsync(cn, ct, tx)
+            ? "ISNULL(UsaTimestamp, 1) AS UsaTimestamp"
+            : "CAST(1 AS bit) AS UsaTimestamp";
+
     private async Task<bool> TableExistsAsync(string tableName, CancellationToken ct)
     {
         await using var cn = new SqlConnection(_connectionString);
@@ -647,6 +686,7 @@ VALUES
             row.HtmlBody,
             row.Subject,
             row.IsActive,
+            row.UsaTimestamp,
             row.Version,
             row.LegacyFileName,
             row.CreatedBy,
@@ -690,6 +730,7 @@ VALUES
         public string HtmlBody { get; set; } = "";
         public string? Subject { get; set; }
         public bool IsActive { get; set; }
+        public bool UsaTimestamp { get; set; } = true;
         public int Version { get; set; }
         public string? LegacyFileName { get; set; }
         public string CreatedBy { get; set; } = "";

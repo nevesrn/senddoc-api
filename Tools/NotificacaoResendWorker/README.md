@@ -13,6 +13,7 @@ Worker para reenvio controlado de notificacoes tipo `N`.
 7. Insere pending em `Email_Comunicado`.
 8. Atualiza `Emails.StatusEnvio = 31` (`Resend`).
 9. Depois de 48h e com retorno final dos itens reenviados, marca o lote como `In11Ready`.
+10. Quando um item fica `Skipped` por supressao SendGrid (bounce, spam, unsubscribe), grava o `StatusEnvio` correspondente em `dbo.Emails` (21/22/23) para o portal nao manter `Pendente` falso; re-sync a cada ciclo para casos antigos (`sql/2026-12-01_resend_skip_sync_email_status.sql`).
 
 ## Banco
 

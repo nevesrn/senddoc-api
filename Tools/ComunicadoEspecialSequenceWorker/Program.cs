@@ -8,6 +8,7 @@ using Azure.Storage.Blobs.Models;
 using Dapper;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Options;
+using SendDoc.Api.Services;
 using SendDoc.Api.Services.ComunicadosEspeciaisSequence;
 
 var builder = Host.CreateApplicationBuilder(args);
@@ -36,6 +37,21 @@ sealed class SequenceWorker(
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        var contentRoot = AppContext.BaseDirectory;
+        var webRoot = Path.Combine(contentRoot, "wwwroot");
+        try
+        {
+            CertificatePdfSupport.Initialize(cfg, contentRoot, webRoot);
+            log.LogInformation(
+                "[OK] DinkToPdf inicializado. Initialized={Initialized}, WebRoot={WebRoot}",
+                CertificatePdfSupport.IsInitialized,
+                webRoot);
+        }
+        catch (Exception ex)
+        {
+            log.LogError(ex, "[ERRO] Falha ao inicializar DinkToPdf — cartas pos-ACEITO podem falhar.");
+        }
+
         log.LogInformation(
             "[OK] Sequence worker iniciado. PollMinutes={PollMinutes}, DeliveredWaitMinutes={DeliveredWaitMinutes}, DryRun={DryRun}, EvolutionDailyMessageLimit={DailyLimit}, MaxPerCycle={MaxPerCycle}, SendDelaySeconds={Delay}, PriorityLotes=[{Priority}]",
             _opt.PollMinutes,
@@ -127,11 +143,11 @@ UPDATE r
         await ProcessWhatsAppRejectedAsync(conn, ct);
         await ReconcileWhatsAppReadyAlreadySentAsync(conn, ct);
 
-        // Limite diario Evolution (Brasil): prioriza pos-ACEITO, depois consentimentos novos.
-        var dailyBudget = await EvolutionDailyBudget.CreateAsync(conn, _opt.EvolutionDailyMessageLimit, log, ct);
-        var cycleBudget = new EvolutionCycleBudget(_opt.EvolutionMaxSendsPerCycle);
-        await ProcessWhatsAppAcceptedAsync(conn, container, joinPrefix, dailyBudget, cycleBudget, ct);
-        await ProcessWhatsAppReadyAsync(conn, dailyBudget, cycleBudget, ct);
+        // Pos-ACEITO: responde sem teto diario. Pedido de ACEITO: ate EvolutionDailyMessageLimit/dia + MaxPerCycle.
+        await ProcessWhatsAppAcceptedAsync(conn, container, joinPrefix, ct);
+        var dailyConsentBudget = await EvolutionDailyBudget.CreateAsync(conn, _opt.EvolutionDailyMessageLimit, log, ct);
+        var cycleConsentBudget = new EvolutionCycleBudget(_opt.EvolutionMaxSendsPerCycle);
+        await ProcessWhatsAppReadyAsync(conn, dailyConsentBudget, cycleConsentBudget, ct);
     }
 
     /// <summary>
@@ -394,7 +410,7 @@ UPDATE dbo.ComunicadoEspecial_Registro
         if (!dailyBudget.HasRoom(consentMessageCost) || !cycleBudget.HasRoom(consentMessageCost))
         {
             log.LogWarning(
-                "[WARN] Sem margem para consentimento (diario {Used}/{Limit}, ciclo {CycleUsed}/{CycleLimit}). Adiado.",
+                "[WARN] Sem margem para pedido de ACEITO (diario {Used}/{Limit}, ciclo {CycleUsed}/{CycleLimit}). Adiado.",
                 dailyBudget.Used,
                 dailyBudget.Limit,
                 cycleBudget.Used,
@@ -518,7 +534,7 @@ ORDER BY
                 cycleBudget.Consume(consentMessageCost);
                 sent++;
                 log.LogInformation(
-                    "[OK] LoteId={LoteId} RegistroId={RegistroId} consentimento WhatsApp enviado ({Telefone}). Diario {Used}/{Limit}, ciclo {CycleUsed}/{CycleLimit}.",
+                    "[OK] LoteId={LoteId} RegistroId={RegistroId} consentimento WhatsApp enviado ({Telefone}). Pedidos ACEITO hoje {Used}/{Limit}, ciclo {CycleUsed}/{CycleLimit}.",
                     item.LoteId,
                     item.RegistroId,
                     telefone,
@@ -536,7 +552,7 @@ ORDER BY
         if (skippedLimit > 0)
         {
             log.LogWarning(
-                "[WARN] Limite diario/ciclo: {Sent} consentimento(s) neste ciclo; {Skipped} restantes aguardam (diario {Used}/{Limit}, ciclo {CycleUsed}/{CycleLimit}).",
+                "[WARN] Limite pedido ACEITO: {Sent} neste ciclo; {Skipped} restantes aguardam (diario {Used}/{Limit}, ciclo {CycleUsed}/{CycleLimit}).",
                 sent,
                 skippedLimit,
                 dailyBudget.Used,
@@ -550,27 +566,10 @@ ORDER BY
         SqlConnection conn,
         BlobContainerClient container,
         string joinPrefix,
-        EvolutionDailyBudget dailyBudget,
-        EvolutionCycleBudget cycleBudget,
         CancellationToken ct)
     {
         if (!cfg.GetValue("ComunicadosEspeciaisSequence:PostConsentEnabled", true))
             return;
-
-        // privacy + details + PDF (reserva maxima por destinatario)
-        const int postConsentMessageCost = 3;
-
-        if (!dailyBudget.HasRoom(postConsentMessageCost) || !cycleBudget.HasRoom(1))
-        {
-            log.LogWarning(
-                "[WARN] Sem margem para pos-consentimento (diario {Used}/{Limit}, ciclo {CycleUsed}/{CycleLimit}; precisa {Cost}).",
-                dailyBudget.Used,
-                dailyBudget.Limit,
-                cycleBudget.Used,
-                cycleBudget.Limit,
-                postConsentMessageCost);
-            return;
-        }
 
         var priorityLotes = _opt.WhatsAppPriorityLoteIds ?? Array.Empty<long>();
         var accepted = (await conn.QueryAsync<WhatsAppAcceptedCandidate>(new CommandDefinition(@"
@@ -606,19 +605,17 @@ ORDER BY
             return;
         }
 
+        log.LogInformation(
+            "[OK] {Count} ACEITO aguardando carta (sem limite diario de pedido; responde normalmente).",
+            accepted.Count);
+
         var sent = 0;
-        var skippedLimit = 0;
+        // Espacamento leve opcional entre cartas; nao usa teto de 30/dia nem MaxPerCycle.
         var delaySeconds = Math.Max(0, _opt.EvolutionSendDelaySeconds);
 
         foreach (var item in accepted)
         {
             ct.ThrowIfCancellationRequested();
-
-            if (!dailyBudget.HasRoom(postConsentMessageCost) || !cycleBudget.HasRoom(1))
-            {
-                skippedLimit = accepted.Count - sent;
-                break;
-            }
 
             if (string.IsNullOrWhiteSpace(item.TelefoneWhatsapp))
             {
@@ -629,8 +626,6 @@ ORDER BY
             if (_opt.DryRun)
             {
                 log.LogInformation("[DryRun] LoteId={LoteId} RegistroId={RegistroId} enviaria pos-consentimento (PDF).", item.LoteId, item.RegistroId);
-                dailyBudget.Consume(postConsentMessageCost);
-                cycleBudget.Consume(1);
                 sent++;
                 continue;
             }
@@ -657,33 +652,17 @@ ORDER BY
                     item.XIdMessage,
                     ct);
 
-                dailyBudget.Consume(postConsentMessageCost);
-                cycleBudget.Consume(1);
                 sent++;
                 log.LogInformation(
-                    "[OK] LoteId={LoteId} RegistroId={RegistroId} pos-consentimento WhatsApp concluido. Diario {Used}/{Limit}, ciclo {CycleUsed}/{CycleLimit}.",
+                    "[OK] LoteId={LoteId} RegistroId={RegistroId} pos-consentimento WhatsApp concluido ({Sent} neste ciclo).",
                     item.LoteId,
                     item.RegistroId,
-                    dailyBudget.Used,
-                    dailyBudget.Limit,
-                    cycleBudget.Used,
-                    cycleBudget.Limit);
+                    sent);
             }
             catch (Exception ex)
             {
                 log.LogError(ex, "[ERRO] Falha pos-consentimento RegistroId={RegistroId}.", item.RegistroId);
             }
-        }
-
-        if (skippedLimit > 0)
-        {
-            log.LogWarning(
-                "[WARN] Limite diario/ciclo: {Skipped} pos-consentimento(s) adiados (diario {Used}/{Limit}, ciclo {CycleUsed}/{CycleLimit}).",
-                skippedLimit,
-                dailyBudget.Used,
-                dailyBudget.Limit,
-                cycleBudget.Used,
-                cycleBudget.Limit);
         }
     }
 
@@ -853,12 +832,13 @@ sealed class SequenceWorkerOptions
     public bool DryRun { get; set; }
 
     /// <summary>
-    /// Maximo de mensagens Evolution por dia (horario Brasil). 0 = sem limite.
-    /// Conta eventos: consentimento + privacy/details/letter. Padrao 30.
+    /// Maximo de pedidos de ACEITO (consentimento) por dia (horario Brasil). 0 = sem limite.
+    /// Conta somente <c>whatsapp_consent_requested</c>. Pos-ACEITO (privacy/details/letter)
+    /// nao entra no teto — janela de conversa apos resposta do cliente.
     /// </summary>
     public int EvolutionDailyMessageLimit { get; set; } = 30;
 
-    /// <summary>Maximo de envios (consent=1; pos-ACEITO conta 1 destinatario) por ciclo do worker. 0 = sem teto por ciclo.</summary>
+    /// <summary>Maximo de pedidos de ACEITO por ciclo do worker. 0 = sem teto por ciclo. Nao aplica a pos-ACEITO.</summary>
     public int EvolutionMaxSendsPerCycle { get; set; } = 2;
 
     /// <summary>Espera entre envios no mesmo ciclo (segundos). 0 = sem espera.</summary>
@@ -891,7 +871,7 @@ sealed class EvolutionCycleBudget
     }
 }
 
-/// <summary>Orcamento diario compartilhado de mensagens Evolution (UTC-3).</summary>
+/// <summary>Orcamento diario so de pedidos de ACEITO Evolution (UTC-3 / Brasil).</summary>
 sealed class EvolutionDailyBudget
 {
     private EvolutionDailyBudget(int limit, int used)
@@ -922,26 +902,22 @@ sealed class EvolutionDailyBudget
     {
         if (limit <= 0)
         {
-            log.LogInformation("[OK] Limite diario Evolution desativado (EvolutionDailyMessageLimit=0).");
+            log.LogInformation("[OK] Limite diario de pedido ACEITO desativado (EvolutionDailyMessageLimit=0).");
             return new EvolutionDailyBudget(0, 0);
         }
 
         var dayStartUtc = GetBrazilDayStartUtc();
+        // So consentimento proativo. Pos-ACEITO nao consome este teto (janela 24h apos resposta).
         var used = await conn.ExecuteScalarAsync<int>(new CommandDefinition(@"
 SELECT COUNT(1)
 FROM dbo.ComunicadoEspecial_Evento WITH (NOLOCK)
 WHERE EventAt >= @DayStartUtc
-  AND EventType IN (
-      'whatsapp_consent_requested',
-      'whatsapp_privacy_sent',
-      'whatsapp_details_sent',
-      'whatsapp_letter_sent'
-  );",
+  AND EventType = 'whatsapp_consent_requested';",
             new { DayStartUtc = dayStartUtc },
             cancellationToken: ct));
 
         log.LogInformation(
-            "[OK] Orcamento diario Evolution (Brasil): {Used}/{Limit} (desde {DayStartUtc:u} UTC).",
+            "[OK] Orcamento diario pedido ACEITO (Brasil): {Used}/{Limit} (desde {DayStartUtc:u} UTC).",
             used,
             limit,
             dayStartUtc);

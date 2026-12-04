@@ -18,7 +18,7 @@ internal static class ComunicadosEspeciaisSendGridJsonBuilder
         string? htmlPdf = null)
     {
         var to = new JsonArray();
-        foreach (var email in ComunicadosEspeciaisRowHelpers.SplitEmails(emails))
+        foreach (var email in SplitEmails(emails))
         {
             to.Add(new JsonObject
             {
@@ -66,7 +66,7 @@ internal static class ComunicadosEspeciaisSendGridJsonBuilder
         };
     }
 
-    public static string BuildJoinJson(string codigo, string tipo, string stampedNotificationJson, string stampJson)
+    public static string BuildJoinJson(string codigo, string tipo, string stampedNotificationJson, string? stampJson)
     {
         var final = new JsonObject
         {
@@ -75,12 +75,29 @@ internal static class ComunicadosEspeciaisSendGridJsonBuilder
             ["destino_azure"] = "COMUNICADOS",
             ["tipo"] = tipo,
             ["notificacao"] = JsonNode.Parse(stampedNotificationJson)?.DeepClone(),
-            ["timestamp"] = JsonNode.Parse(stampJson)?.DeepClone(),
             ["eventos"] = new JsonArray()
         };
+
+        if (!string.IsNullOrWhiteSpace(stampJson))
+            final["timestamp"] = JsonNode.Parse(stampJson)?.DeepClone();
 
         return final.ToJsonString(new JsonSerializerOptions { WriteIndented = true });
     }
 
+    public static string StripCarimboPlaceholder(string json) =>
+        json.Replace("{{carimbo}}", "", StringComparison.OrdinalIgnoreCase);
+
     public static byte[] ToUtf8Bytes(string json) => Encoding.UTF8.GetBytes(json);
+
+    private static IEnumerable<string> SplitEmails(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+            yield break;
+
+        foreach (var item in value.Split(new[] { ',', ';', ' ', '\t', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            if (item.Contains('@') && item.Contains('.'))
+                yield return item;
+        }
+    }
 }

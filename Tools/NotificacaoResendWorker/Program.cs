@@ -386,6 +386,7 @@ WHERE e.X_Id_Message = @XIdMessage
         if (!sg.CanResend)
         {
             await MarkItemAsync(conn, item.ItemId, "Skipped", sg.Action, sg.Reason, null, null, ct);
+            await ApplySuppressionStatusToEmailAsync(conn, item, sg.Action, ct);
             return;
         }
 
@@ -537,6 +538,84 @@ UPDATE dbo.Notificacao_Resend_Item
         }
     }
 
+    private static int? MapSkipActionToStatusEnvio(string? action) =>
+        (action ?? "").Trim() switch
+        {
+            "HardBounceSuppressed" or "BounceSuppressed" => 21,
+            "TemporaryBounceSuppressed" => 22,
+            "SpamReportSuppressed" or "GlobalUnsubscribe" => 23,
+            _ => null
+        };
+
+    private static Task<int> ApplySuppressionStatusToEmailAsync(
+        SqlConnection conn,
+        ResendItem item,
+        string? sendGridAction,
+        CancellationToken ct)
+    {
+        var status = MapSkipActionToStatusEnvio(sendGridAction);
+        if (status is null)
+            return Task.FromResult(0);
+
+        return conn.ExecuteAsync(new CommandDefinition(@"
+UPDATE e
+   SET StatusEnvio = @StatusEnvio
+FROM dbo.Emails e
+WHERE e.X_Id_Message = @XIdMessage
+  AND e.dtVencimento = @DtVencimento
+  AND e.StatusEnvio IN (0, 11, 31);
+
+UPDATE dbo.Notificacao_Resend_Item
+   SET FinalStatus = @StatusEnvio,
+       StatusCurrent = @StatusEnvio,
+       UpdatedAt = SYSUTCDATETIME()
+ WHERE ItemId = @ItemId
+   AND Status = N'Skipped';",
+            new
+            {
+                StatusEnvio = status.Value,
+                XIdMessage = item.X_Id_Message,
+                item.DtVencimento,
+                item.ItemId
+            },
+            commandTimeout: 60,
+            cancellationToken: ct));
+    }
+
+    private static Task<int> SyncSuppressedSkipsToEmailStatusAsync(SqlConnection conn, CancellationToken ct) =>
+        conn.ExecuteAsync(new CommandDefinition(@"
+UPDATE e
+   SET StatusEnvio = mapped.NewStatus
+FROM dbo.Emails e
+INNER JOIN dbo.Notificacao_Resend_Item i
+        ON i.X_Id_Message = e.X_Id_Message AND i.dtVencimento = e.dtVencimento
+CROSS APPLY (
+    SELECT CASE
+        WHEN i.SendGridAction IN (N'HardBounceSuppressed', N'BounceSuppressed') THEN 21
+        WHEN i.SendGridAction = N'TemporaryBounceSuppressed' THEN 22
+        WHEN i.SendGridAction IN (N'SpamReportSuppressed', N'GlobalUnsubscribe') THEN 23
+        ELSE NULL
+    END AS NewStatus
+) mapped
+WHERE i.Status = N'Skipped'
+  AND mapped.NewStatus IS NOT NULL
+  AND e.StatusEnvio IN (0, 11, 31);
+
+UPDATE i
+   SET FinalStatus = e.StatusEnvio,
+       StatusCurrent = e.StatusEnvio,
+       UpdatedAt = SYSUTCDATETIME()
+FROM dbo.Notificacao_Resend_Item i
+INNER JOIN dbo.Emails e ON e.X_Id_Message = i.X_Id_Message AND e.dtVencimento = i.dtVencimento
+WHERE i.Status = N'Skipped'
+  AND i.SendGridAction IN (
+        N'HardBounceSuppressed', N'BounceSuppressed', N'TemporaryBounceSuppressed',
+        N'SpamReportSuppressed', N'GlobalUnsubscribe')
+  AND (i.FinalStatus IS NULL OR i.FinalStatus IN (0, 11, 31))
+  AND e.StatusEnvio NOT IN (0, 11, 31);",
+            commandTimeout: 120,
+            cancellationToken: ct));
+
     private static Task MarkItemAsync(
         SqlConnection conn,
         long itemId,
@@ -547,6 +626,11 @@ UPDATE dbo.Notificacao_Resend_Item
         long? emailComunicadoId,
         CancellationToken ct)
     {
+        if (!string.IsNullOrEmpty(reason) && reason.Length > 3800)
+            reason = reason.Substring(0, 3800);
+        if (!string.IsNullOrEmpty(action) && action.Length > 40)
+            action = action.Substring(0, 40);
+
         return conn.ExecuteAsync(new CommandDefinition(@"
 UPDATE dbo.Notificacao_Resend_Item
    SET Status = @Status,
@@ -588,6 +672,10 @@ WHERE i.Status IN ('Pending', 'Queued')
 
     private async Task RefreshIn11ReadinessAsync(SqlConnection conn, CancellationToken ct)
     {
+        var synced = await SyncSuppressedSkipsToEmailStatusAsync(conn, ct);
+        if (synced > 0)
+            log.LogInformation("{Count} e-mail(s) atualizados apos Skipped por supressao SendGrid (portal/snapshot).", synced);
+
         await CloseAlreadyDeliveredResendItemsAsync(conn, ct);
 
         await conn.ExecuteAsync(new CommandDefinition(@"

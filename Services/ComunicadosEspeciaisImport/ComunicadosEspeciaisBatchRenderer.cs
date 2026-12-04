@@ -18,6 +18,7 @@ public sealed class ComunicadosEspeciaisBatchRenderer
     public async Task<IReadOnlyList<ComunicadosEspeciaisReleaseItem>> BuildReleaseItemsAsync(
         string tipo,
         IReadOnlyList<SheetRow> rows,
+        bool emailOnly,
         CancellationToken ct)
     {
         var normalizedTarget = ComunicadosEspeciaisImportValidator.NormalizeImportTarget(tipo)
@@ -27,20 +28,21 @@ public sealed class ComunicadosEspeciaisBatchRenderer
             ?? throw new InvalidOperationException("Layout sem template ativo: " + normalizedTarget);
 
         if (!ComunicadosEspeciaisTemplateApelido.IsLegacyImportTipo(normalizedTarget))
-            return BuildGenericLayout(active, normalizedTarget, rows);
+            return BuildGenericLayout(active, normalizedTarget, rows, emailOnly);
 
         return normalizedTarget switch
         {
-            "INADIMPLENCIA" => BuildInadimplencia(active, rows),
-            "IMOTIVADO" => BuildImotivado(active, rows),
-            "COMUNICADO" => BuildComunicado(active, rows),
+            "INADIMPLENCIA" => BuildInadimplencia(active, rows, emailOnly),
+            "IMOTIVADO" => BuildImotivado(active, rows, emailOnly),
+            "COMUNICADO" => BuildComunicado(active, rows, emailOnly),
             _ => throw new InvalidOperationException("Layout invalido para release: " + normalizedTarget)
         };
     }
 
     private IReadOnlyList<ComunicadosEspeciaisReleaseItem> BuildInadimplencia(
         ComunicadoEspecialActiveTemplateDto template,
-        IReadOnlyList<SheetRow> rows)
+        IReadOnlyList<SheetRow> rows,
+        bool emailOnly)
     {
         var groups = ComunicadosEspeciaisInadimplenciaGrouping.GroupRows(rows);
         var result = new List<ComunicadosEspeciaisReleaseItem>();
@@ -48,7 +50,10 @@ public sealed class ComunicadosEspeciaisBatchRenderer
         foreach (var group in groups)
         {
             var first = group.First();
-            var contact = ComunicadosEspeciaisRowHelpers.ExtractContactInfo(first.Row);
+            if (!ComunicadosEspeciaisRowHelpers.HasAnyContact(first.Row, emailOnly))
+                continue;
+
+            var contact = ComunicadosEspeciaisRowHelpers.ExtractContactInfo(first.Row, emailOnly);
             var codigo = Guid.NewGuid().ToString("N");
             var tabela = ComunicadosEspeciaisInadimplenciaGrouping.BuildTabelaHtml(group);
 
@@ -85,7 +90,8 @@ public sealed class ComunicadosEspeciaisBatchRenderer
 
     private IReadOnlyList<ComunicadosEspeciaisReleaseItem> BuildImotivado(
         ComunicadoEspecialActiveTemplateDto template,
-        IReadOnlyList<SheetRow> rows)
+        IReadOnlyList<SheetRow> rows,
+        bool emailOnly)
     {
         var result = new List<ComunicadosEspeciaisReleaseItem>();
         foreach (var row in rows)
@@ -94,10 +100,10 @@ public sealed class ComunicadosEspeciaisBatchRenderer
             var cpfCnpj = ComunicadosEspeciaisRowHelpers.SheetValue(row, 2, "CPF", "CNPJ", "CPFCNPJ", "CPF/CNPJ");
             var data = ComunicadosEspeciaisRowHelpers.FormatDateText(ComunicadosEspeciaisRowHelpers.SheetValue(row, 3, "DATA", "DATAADESAO", "DATAREF", "DATAREFERENCIA"));
             var email = ComunicadosEspeciaisRowHelpers.FirstEmail(row);
-            if (string.IsNullOrWhiteSpace(empresa) || !ComunicadosEspeciaisRowHelpers.HasAnyContact(row))
+            if (string.IsNullOrWhiteSpace(empresa) || !ComunicadosEspeciaisRowHelpers.HasAnyContact(row, emailOnly))
                 continue;
 
-            var contact = ComunicadosEspeciaisRowHelpers.ExtractContactInfo(row);
+            var contact = ComunicadosEspeciaisRowHelpers.ExtractContactInfo(row, emailOnly);
             var codigo = Guid.NewGuid().ToString("N");
             var values = ComunicadosEspeciaisVariableResolver.Resolve(
                 template.Variables,
@@ -128,7 +134,8 @@ public sealed class ComunicadosEspeciaisBatchRenderer
 
     private IReadOnlyList<ComunicadosEspeciaisReleaseItem> BuildComunicado(
         ComunicadoEspecialActiveTemplateDto template,
-        IReadOnlyList<SheetRow> rows)
+        IReadOnlyList<SheetRow> rows,
+        bool emailOnly)
     {
         var result = new List<ComunicadosEspeciaisReleaseItem>();
         foreach (var row in rows)
@@ -141,10 +148,10 @@ public sealed class ComunicadosEspeciaisBatchRenderer
                 assunto = "NOTIFICACAO DE ATUALIZACAO DE CADASTRO";
 
             var email = ComunicadosEspeciaisRowHelpers.FirstEmail(row);
-            if (string.IsNullOrWhiteSpace(empresa) || !ComunicadosEspeciaisRowHelpers.HasAnyContact(row))
+            if (string.IsNullOrWhiteSpace(empresa) || !ComunicadosEspeciaisRowHelpers.HasAnyContact(row, emailOnly))
                 continue;
 
-            var contact = ComunicadosEspeciaisRowHelpers.ExtractContactInfo(row);
+            var contact = ComunicadosEspeciaisRowHelpers.ExtractContactInfo(row, emailOnly);
             var codigo = Guid.NewGuid().ToString("N");
             var values = ComunicadosEspeciaisVariableResolver.Resolve(
                 template.Variables,
@@ -180,20 +187,21 @@ public sealed class ComunicadosEspeciaisBatchRenderer
     private IReadOnlyList<ComunicadosEspeciaisReleaseItem> BuildGenericLayout(
         ComunicadoEspecialActiveTemplateDto template,
         string apelido,
-        IReadOnlyList<SheetRow> rows)
+        IReadOnlyList<SheetRow> rows,
+        bool emailOnly)
     {
         var result = new List<ComunicadosEspeciaisReleaseItem>();
         foreach (var row in rows)
         {
             var email = ComunicadosEspeciaisRowHelpers.FirstEmail(row);
-            if (!ComunicadosEspeciaisRowHelpers.HasAnyContact(row))
+            if (!ComunicadosEspeciaisRowHelpers.HasAnyContact(row, emailOnly))
                 continue;
 
             var empresa = ComunicadosEspeciaisRowHelpers.SheetValue(row, -1, "EMPRESA", "RAZAOSOCIAL", "NOMEEMPRESA", "NOMEDAEMPRESA");
             if (string.IsNullOrWhiteSpace(empresa))
                 empresa = email;
 
-            var contact = ComunicadosEspeciaisRowHelpers.ExtractContactInfo(row);
+            var contact = ComunicadosEspeciaisRowHelpers.ExtractContactInfo(row, emailOnly);
             var codigo = Guid.NewGuid().ToString("N");
             var values = ComunicadosEspeciaisVariableResolver.Resolve(
                 template.Variables,

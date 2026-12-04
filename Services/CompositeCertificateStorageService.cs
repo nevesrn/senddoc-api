@@ -23,15 +23,38 @@ public sealed class CompositeCertificateStorageService : IAzureBlobService
 
     public async Task<Stream?> TryDownloadAsync(string blobName, CancellationToken ct)
     {
-        var fromBlob = await _blob.TryDownloadAsync(blobName, ct);
-        if (fromBlob is not null)
-            return fromBlob;
+        Exception? blobError = null;
+        try
+        {
+            var fromBlob = await _blob.TryDownloadAsync(blobName, ct);
+            if (fromBlob is not null)
+                return fromBlob;
+        }
+        catch (Exception ex)
+        {
+            blobError = ex;
+            _logger.LogWarning(ex, "Blob download falhou; tentando File Share: '{Path}'", blobName);
+        }
 
-        var fromShare = await _fileShare.TryDownloadAsync(blobName, ct);
-        if (fromShare is not null)
-            _logger.LogInformation("Storage fallback FileShare HIT: '{Path}'", blobName);
+        try
+        {
+            var fromShare = await _fileShare.TryDownloadAsync(blobName, ct);
+            if (fromShare is not null)
+            {
+                _logger.LogInformation("Storage fallback FileShare HIT: '{Path}'", blobName);
+                return fromShare;
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "File Share download falhou: '{Path}'", blobName);
+            throw blobError ?? ex;
+        }
 
-        return fromShare;
+        if (blobError is not null)
+            throw blobError;
+
+        return null;
     }
 
     public Task UploadAsync(string blobName, byte[] bytes, CancellationToken ct) =>

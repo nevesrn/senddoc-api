@@ -12,6 +12,9 @@ public static class CertificateStoragePaths
          ?? configuration["ComunicadosEspeciaisImport:JoinBlobPrefix"]
          ?? "COMUNICADOS").Trim().Trim('/');
 
+    public static string GetTelegramasPrefix(IConfiguration configuration) =>
+        (configuration["Telegrama:JoinBlobPrefix"] ?? "TELEGRAMAS").Trim().Trim('/');
+
     /// <summary>Raizes JOIN: NOTIFICACAO (blob novo) e NOT PROCESSANDO/JOIN (layout legado no blob/share).</summary>
     public static IReadOnlyList<string> GetNotificationJoinRoots(IConfiguration configuration)
     {
@@ -90,6 +93,37 @@ public static class CertificateStoragePaths
             fileName = fileName[..fileName.LastIndexOf('.')];
 
         return fileName.Trim();
+    }
+
+    public static string NormalizeTelegramaJsonStem(string raw)
+    {
+        var s = (raw ?? string.Empty).Trim().TrimStart('/');
+        foreach (var prefix in new[] { "TELEGRAMAS/", "TELEGRAMA/" })
+        {
+            if (s.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                s = s[prefix.Length..];
+        }
+
+        var fileName = s.Replace('\\', '/').Split('/', StringSplitOptions.RemoveEmptyEntries).LastOrDefault() ?? s;
+        if (fileName.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
+            fileName = fileName[..fileName.LastIndexOf('.')];
+
+        return fileName.Trim();
+    }
+
+    public static List<string> BuildTelegramaJsonCandidates(string raw, IConfiguration configuration)
+    {
+        var stem = NormalizeTelegramaJsonStem(raw);
+        if (string.IsNullOrWhiteSpace(stem))
+            return new List<string>();
+
+        var prefix = GetTelegramasPrefix(configuration);
+        var ordered = new List<string>();
+        AddCandidate(ordered, $"{prefix}/{stem}.json");
+        AddCandidate(ordered, $"{prefix}/{stem.ToUpperInvariant()}.json");
+        AddCandidate(ordered, $"{prefix}/{stem.ToLowerInvariant()}.json");
+        AddCandidate(ordered, $"{stem}.json");
+        return ordered;
     }
 
     /// <summary>
@@ -193,6 +227,7 @@ public static class CertificateStoragePaths
         || path.StartsWith("NOT PROCESSANDO/", StringComparison.OrdinalIgnoreCase)
         || path.StartsWith("NOT PROCESSADO/", StringComparison.OrdinalIgnoreCase)
         || path.StartsWith("FILA/", StringComparison.OrdinalIgnoreCase)
+        || path.StartsWith("TELEGRAMAS/", StringComparison.OrdinalIgnoreCase)
         || path.StartsWith("HAPVIDA_", StringComparison.OrdinalIgnoreCase);
 
     public static List<string> ExpandCaseCandidatePaths(IEnumerable<string> paths)
@@ -352,6 +387,7 @@ public static class CertificateStoragePaths
         || segment.Equals("NOT PROCESSANDO", StringComparison.OrdinalIgnoreCase)
         || segment.Equals("NOT PROCESSADO", StringComparison.OrdinalIgnoreCase)
         || segment.Equals("FILA", StringComparison.OrdinalIgnoreCase)
+        || segment.Equals("TELEGRAMAS", StringComparison.OrdinalIgnoreCase)
         || segment.StartsWith("HAPVIDA_", StringComparison.OrdinalIgnoreCase);
 
     private static IEnumerable<string> SegmentCaseVariants(string segment, bool isStoragePrefix)

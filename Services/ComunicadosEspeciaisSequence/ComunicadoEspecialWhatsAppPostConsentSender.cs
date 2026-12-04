@@ -49,7 +49,7 @@ UPDATE dbo.ComunicadoEspecial_WhatsAppFluxo
             {
                 await InsertEventAsync(conn, registroId, "whatsapp_json_not_found", null, JsonSerializer.Serialize(new { joinPath }), ct);
                 await RevertToAcceptedAsync(conn, registroId, ct);
-                return;
+                throw new InvalidOperationException($"Join JSON nao encontrado: {joinPath}");
             }
 
             var jsonBytes = Encoding.UTF8.GetBytes(joinJson);
@@ -58,7 +58,7 @@ UPDATE dbo.ComunicadoEspecial_WhatsAppFluxo
             {
                 await InsertEventAsync(conn, registroId, "whatsapp_json_html_empty", null, JsonSerializer.Serialize(new { joinPath }), ct);
                 await RevertToAcceptedAsync(conn, registroId, ct);
-                return;
+                throw new InvalidOperationException($"HTML do e-mail vazio no join: {joinPath}");
             }
 
             var pdfHtml = ComunicadoEspecialWhatsAppContentHelpers.ExtractPdfHtml(jsonBytes);
@@ -66,17 +66,36 @@ UPDATE dbo.ComunicadoEspecial_WhatsAppFluxo
             var contentRoot = AppContext.BaseDirectory;
             var webRoot = Path.Combine(contentRoot, "wwwroot");
 
-            var (pdf, diagnostics) = await ComunicadosEspeciaisWhatsAppLetterPdf.TryGeneratePreviewOnlyAsync(
-                pdfHtml, codigo, webRoot, contentRoot, cfg, ct, htmlPreparedAtRelease);
+            // Sempre tenta gerar o PDF; se falhar, segue com texto (nao bloqueia o cliente).
+            byte[]? pdf = null;
+            string diagnostics = "";
+            string pdfReason = "not_attempted";
+            var pdfValid = false;
+            try
+            {
+                (pdf, diagnostics) = await ComunicadosEspeciaisWhatsAppLetterPdf.TryGeneratePreviewOnlyAsync(
+                    pdfHtml, codigo, webRoot, contentRoot, cfg, ct, htmlPreparedAtRelease);
+                pdfValid = ComunicadosEspeciaisWhatsAppLetterPdf.IsValidLetterPdf(pdf, out pdfReason);
+            }
+            catch (Exception ex)
+            {
+                pdfReason = "exception";
+                diagnostics = ex.ToString();
+            }
 
-            var pdfValid = ComunicadosEspeciaisWhatsAppLetterPdf.IsValidLetterPdf(pdf, out var pdfReason);
             if (!pdfValid || pdf is null)
             {
                 var eventType = pdf is { Length: > 0 } ? "whatsapp_letter_pdf_blank" : "whatsapp_letter_pdf_error";
                 await InsertEventAsync(conn, registroId, eventType, null,
-                    JsonSerializer.Serialize(new { joinPath, pdfBytes = pdf?.Length ?? 0, pdfReason, diagnostics, source = "sequence_worker" }), ct);
-                await RevertToAcceptedAsync(conn, registroId, ct);
-                return;
+                    JsonSerializer.Serialize(new
+                    {
+                        joinPath,
+                        pdfBytes = pdf?.Length ?? 0,
+                        pdfReason,
+                        diagnostics,
+                        fallback = "text_only",
+                        source = "sequence_worker"
+                    }), ct);
             }
 
             var privacyBody = ComunicadoEspecialWhatsAppContentHelpers.BuildPrivacyMessage(nomeOperadora);
@@ -92,14 +111,34 @@ UPDATE dbo.ComunicadoEspecial_WhatsAppFluxo
                 var detailId = detailResult.MessageId ?? $"evolution:{Guid.NewGuid():N}";
                 await InsertEventAsync(conn, registroId, "whatsapp_details_sent", detailId, detailResult.RawResponse, ct);
             }
+            else if (!pdfValid)
+            {
+                throw new InvalidOperationException(
+                    $"Sem texto da carta e PDF invalido ({pdfReason}). Nao ha conteudo para enviar.");
+            }
 
-            var base64 = Convert.ToBase64String(pdf);
-            var fileName = $"{codigo}_carta.pdf";
-            var mediaResult = await ComunicadoEspecialWhatsAppEvolutionClient.SendMediaAsync(
-                cfg, telefone, "application/pdf", fileName, base64, "Carta do comunicado", ct);
-            var mediaId = mediaResult.MessageId ?? $"evolution:{Guid.NewGuid():N}";
-            await InsertEventAsync(conn, registroId, "whatsapp_letter_sent", mediaId,
-                JsonSerializer.Serialize(new { joinPath, diagnostics, pdfReason, source = "sequence_worker" }), ct);
+            if (pdfValid && pdf is not null)
+            {
+                var base64 = Convert.ToBase64String(pdf);
+                var fileName = $"{codigo}_carta.pdf";
+                var mediaResult = await ComunicadoEspecialWhatsAppEvolutionClient.SendMediaAsync(
+                    cfg, telefone, "application/pdf", fileName, base64, "Carta do comunicado", ct);
+                var mediaId = mediaResult.MessageId ?? $"evolution:{Guid.NewGuid():N}";
+                await InsertEventAsync(conn, registroId, "whatsapp_letter_sent", mediaId,
+                    JsonSerializer.Serialize(new { joinPath, diagnostics, pdfReason, source = "sequence_worker" }), ct);
+            }
+            else
+            {
+                await InsertEventAsync(conn, registroId, "whatsapp_letter_skipped_pdf_error", null,
+                    JsonSerializer.Serialize(new
+                    {
+                        joinPath,
+                        pdfReason,
+                        diagnostics,
+                        message = "Carta enviada apenas em texto (PDF indisponivel).",
+                        source = "sequence_worker"
+                    }), ct);
+            }
 
             await conn.ExecuteAsync(new CommandDefinition(@"
 UPDATE dbo.ComunicadoEspecial_WhatsAppFluxo

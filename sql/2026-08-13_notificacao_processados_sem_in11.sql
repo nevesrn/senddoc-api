@@ -1,8 +1,8 @@
 -- Portal /notificacoes: Processados vs Processando
 --
 -- Regra:
---   *_EMAIL.TXT (sem IN11): se Total bate com Sucesso (sem insucesso/reenvio) -> Processados
---   Demais arquivos (com IN11): ficam em Processando ate Status = In11Generated (download IN11)
+--   Processados: In11Generated, *_EMAIL.TXT 100% ok, legado sem lote
+--   Processando: In11Ready e demais aguardando download IN11
 --
 -- Aplicar no banco do PortalEnvios (DefaultConnection) e depois:
 --   POST /api/notificacoes/arquivos-status/refresh?full=1  (admin)
@@ -106,7 +106,7 @@ BEGIN
                 COALESCE(r.ResendQueued, 0) AS ResendQueued,
                 COALESCE(r.ResendSkipped, 0) AS ResendSkipped,
                 CASE
-                    -- Email-only (ex.: NT.ND.xxx.TXT_EMAIL.TXT): sem IN11; 100% sucesso -> Processados
+                    WHEN b.Status = N'In11Generated' THEN 1
                     WHEN LTRIM(RTRIM(ea.Arquivo_Nome)) LIKE N'%\_EMAIL.TXT' ESCAPE N'\'
                      AND a.Total > 0
                      AND a.Total = a.Sucesso + a.Insucesso + a.Processado
@@ -114,9 +114,12 @@ BEGIN
                      AND a.Resend = 0
                      AND a.Sucesso >= a.Total
                     THEN 1
-                    -- Demais notificacoes: Processados somente apos baixar IN11
-                    WHEN LTRIM(RTRIM(ea.Arquivo_Nome)) NOT LIKE N'%\_EMAIL.TXT' ESCAPE N'\'
-                     AND b.Status = N'In11Generated'
+                    WHEN b.BatchId IS NULL
+                     AND ISNULL(b.Status, N'') = N''
+                     AND a.Total > 0
+                     AND a.Sucesso >= a.Total
+                     AND a.Insucesso = 0
+                     AND a.Resend = 0
                     THEN 1
                     ELSE 0
                 END AS IsProcessed
@@ -222,16 +225,6 @@ WHERE s.IsProcessed = 0
   AND s.Insucesso = 0
   AND s.Resend = 0
   AND s.Sucesso >= s.Total;
-
--- Arquivos com IN11 marcados como Processados antes do download voltam para Processando
-UPDATE s
-   SET s.IsProcessed = 0,
-       s.UpdatedAt   = sysutcdatetime(),
-       s.FrozenAt    = NULL
-FROM dbo.Notificacao_Arquivo_Status s
-WHERE s.IsProcessed = 1
-  AND LTRIM(RTRIM(s.Arquivo_Nome)) NOT LIKE N'%\_EMAIL.TXT' ESCAPE N'\'
-  AND ISNULL(s.ResendStatus, N'') <> N'In11Generated';
 
 EXEC dbo.RebuildNotificacao_Arquivo_Status @FullRefresh = 1;
 GO

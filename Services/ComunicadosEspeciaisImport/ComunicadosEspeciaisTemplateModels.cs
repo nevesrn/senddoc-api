@@ -18,6 +18,7 @@ public sealed record ComunicadoEspecialTemplateDto(
     string HtmlBody,
     string? Subject,
     bool IsActive,
+    bool UsaTimestamp,
     int Version,
     string? LegacyFileName,
     string CreatedBy,
@@ -33,6 +34,7 @@ public sealed record ComunicadoEspecialActiveTemplateDto(
     string HtmlBody,
     string? Subject,
     int Version,
+    bool UsaTimestamp,
     IReadOnlyList<ComunicadoEspecialTemplateVariableDto> Variables);
 
 public sealed record ComunicadoEspecialTemplateListItemDto(
@@ -41,6 +43,7 @@ public sealed record ComunicadoEspecialTemplateListItemDto(
     string Tipo,
     string? Subject,
     bool IsActive,
+    bool UsaTimestamp,
     int Version,
     string? UpdatedBy,
     DateTime? UpdatedAt);
@@ -51,6 +54,7 @@ public sealed record ComunicadoEspecialTemplateSaveRequest(
     string HtmlBody,
     string? Subject,
     bool Activate,
+    bool? UsaTimestamp,
     IReadOnlyList<ComunicadoEspecialTemplateVariableDto>? Variables);
 
 public sealed record ComunicadoEspecialTemplatePreviewRequest(

@@ -4,7 +4,7 @@ namespace SendDoc.Api.Services.HapvidaBoletos;
 
 internal static class HapvidaBoletosAccess
 {
-    /// <summary>Gerar PDF: apenas Senha_Nivel = 0.</summary>
+    /// <summary>Boletos e aprovacao de remessas: Senha_Nivel 0 ou 4.</summary>
     public static bool CanGeneratePdf(ClaimsPrincipal? user)
     {
         if (user?.Identity?.IsAuthenticated != true)
@@ -12,7 +12,7 @@ internal static class HapvidaBoletosAccess
 
         var nivelRaw = user.FindFirst("nivel")?.Value;
         if (int.TryParse(nivelRaw, out var nivel))
-            return nivel == 0;
+            return nivel is 0 or 4;
 
         return user.IsInRole("admin");
     }

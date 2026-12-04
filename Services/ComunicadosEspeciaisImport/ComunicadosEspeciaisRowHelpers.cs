@@ -53,17 +53,29 @@ internal static class ComunicadosEspeciaisRowHelpers
 
     public static string FirstEmail(SheetRow row) => OrderedImportEmails(row).FirstOrDefault() ?? "";
 
-    public static bool HasAnyContact(SheetRow row)
+    public static bool HasAnyContact(SheetRow row) =>
+        HasAnyContact(row, emailOnly: false);
+
+    public static bool HasAnyContact(SheetRow row, bool emailOnly)
     {
-        var contact = ExtractContactInfo(row);
-        var email1 = FirstEmail(row);
-        return ComunicadoEspecialContactSequence.HasAnyContact(
-            email1,
-            contact.Email2,
-            contact.Email3,
-            contact.Whatsapp1,
-            contact.Whatsapp2);
+        if (emailOnly)
+            return OrderedImportEmails(row).Count > 0;
+
+        return HasAnyContact(
+            FirstEmail(row),
+            ExtractContactInfo(row).Email2,
+            ExtractContactInfo(row).Email3,
+            ExtractContactInfo(row).Whatsapp1,
+            ExtractContactInfo(row).Whatsapp2);
     }
+
+    private static bool HasAnyContact(
+        string? email1,
+        string? email2,
+        string? email3,
+        string? whatsapp1,
+        string? whatsapp2) =>
+        ComunicadoEspecialContactSequence.HasAnyContact(email1, email2, email3, whatsapp1, whatsapp2);
 
     public static string PrimaryContactKey(SheetRow row)
     {
@@ -88,10 +100,10 @@ internal static class ComunicadosEspeciaisRowHelpers
         return string.IsNullOrWhiteSpace(value) ? "" : NormalizeKey(value);
     }
 
-    public static ComunicadosEspeciaisContactInfo ExtractContactInfo(SheetRow row)
+    public static ComunicadosEspeciaisContactInfo ExtractContactInfo(SheetRow row, bool emailOnly = false)
     {
         var emails = OrderedImportEmails(row);
-        return new ComunicadosEspeciaisContactInfo(
+        var info = new ComunicadosEspeciaisContactInfo(
             emails.Count > 1 ? Trunc(emails[1], 320) : null,
             emails.Count > 2 ? Trunc(emails[2], 320) : null,
             Trunc(OnlyDigits(SheetValue(row, -1, "WHATSAPP1")), 20),
@@ -102,6 +114,8 @@ internal static class ComunicadosEspeciaisRowHelpers
             Trunc(SheetValue(row, -1, "CIDADE"), 100),
             Trunc(SheetValue(row, -1, "UF"), 2),
             Trunc(OnlyDigits(SheetValue(row, -1, "CEP")), 10));
+
+        return emailOnly ? info.WithoutWhatsApp() : info;
     }
 
     private static void AddEmailDistinct(List<string> target, string email)

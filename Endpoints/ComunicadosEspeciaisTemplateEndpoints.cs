@@ -13,7 +13,7 @@ public static class ComunicadosEspeciaisTemplateEndpoints
             string? tipo,
             CancellationToken ct) =>
         {
-            if (!ComunicadosEspeciaisAccess.CanManageTemplates(ctx.User))
+            if (!ComunicadosEspeciaisAccess.CanManageTemplates(ctx))
                 return Results.Forbid();
 
             try
@@ -35,7 +35,7 @@ public static class ComunicadosEspeciaisTemplateEndpoints
             IComunicadosEspeciaisTemplateService svc,
             string tipo) =>
         {
-            if (!ComunicadosEspeciaisAccess.CanManageTemplates(ctx.User))
+            if (!ComunicadosEspeciaisAccess.CanManageTemplates(ctx))
                 return Results.Forbid();
 
             try
@@ -62,7 +62,7 @@ public static class ComunicadosEspeciaisTemplateEndpoints
             IComunicadosEspeciaisTemplateService svc,
             CancellationToken ct) =>
         {
-            if (!ComunicadosEspeciaisAccess.CanManageTemplates(ctx.User))
+            if (!ComunicadosEspeciaisAccess.CanManageTemplates(ctx))
                 return Results.Forbid();
 
             if (!ctx.Request.HasFormContentType)
@@ -98,7 +98,7 @@ public static class ComunicadosEspeciaisTemplateEndpoints
             IComunicadosEspeciaisTemplateImageService imageSvc,
             CancellationToken ct) =>
         {
-            if (!ComunicadosEspeciaisAccess.CanManageTemplates(ctx.User))
+            if (!ComunicadosEspeciaisAccess.CanManageTemplates(ctx))
                 return Results.Forbid();
 
             var publicBaseUrl = ResolveTemplatePublicBaseUrl(ctx);
@@ -112,7 +112,7 @@ public static class ComunicadosEspeciaisTemplateEndpoints
             IComunicadosEspeciaisTemplateImageService imageSvc,
             CancellationToken ct) =>
         {
-            if (!ComunicadosEspeciaisAccess.CanManageTemplates(ctx.User))
+            if (!ComunicadosEspeciaisAccess.CanManageTemplates(ctx))
                 return Results.Forbid();
 
             if (!ctx.Request.HasFormContentType)
@@ -149,7 +149,7 @@ public static class ComunicadosEspeciaisTemplateEndpoints
             IComunicadosEspeciaisTemplateImageService imageSvc,
             CancellationToken ct) =>
         {
-            if (!ComunicadosEspeciaisAccess.CanManageTemplates(ctx.User))
+            if (!ComunicadosEspeciaisAccess.CanManageTemplates(ctx))
                 return Results.Forbid();
 
             var ok = await imageSvc.DeleteAsync(fileName, ct);
@@ -162,7 +162,7 @@ public static class ComunicadosEspeciaisTemplateEndpoints
             IComunicadosEspeciaisTemplateService svc,
             CancellationToken ct) =>
         {
-            if (!ComunicadosEspeciaisAccess.CanManageTemplates(ctx.User))
+            if (!ComunicadosEspeciaisAccess.CanManageTemplates(ctx))
                 return Results.Forbid();
 
             var item = await svc.GetAsync(templateId, ct);
@@ -175,7 +175,7 @@ public static class ComunicadosEspeciaisTemplateEndpoints
             IComunicadosEspeciaisTemplateService svc,
             CancellationToken ct) =>
         {
-            if (!ComunicadosEspeciaisAccess.CanManageTemplates(ctx.User))
+            if (!ComunicadosEspeciaisAccess.CanManageTemplates(ctx))
                 return Results.Forbid();
 
             var user = ctx.User?.Identity?.Name ?? "desconhecido";
@@ -197,7 +197,7 @@ public static class ComunicadosEspeciaisTemplateEndpoints
             IComunicadosEspeciaisTemplateService svc,
             CancellationToken ct) =>
         {
-            if (!ComunicadosEspeciaisAccess.CanManageTemplates(ctx.User))
+            if (!ComunicadosEspeciaisAccess.CanManageTemplates(ctx))
                 return Results.Forbid();
 
             var user = ctx.User?.Identity?.Name ?? "desconhecido";
@@ -218,7 +218,7 @@ public static class ComunicadosEspeciaisTemplateEndpoints
             IComunicadosEspeciaisTemplateService svc,
             CancellationToken ct) =>
         {
-            if (!ComunicadosEspeciaisAccess.CanManageTemplates(ctx.User))
+            if (!ComunicadosEspeciaisAccess.CanManageTemplates(ctx))
                 return Results.Forbid();
 
             var user = ctx.User?.Identity?.Name ?? "desconhecido";
@@ -232,7 +232,7 @@ public static class ComunicadosEspeciaisTemplateEndpoints
             IComunicadosEspeciaisTemplateService svc,
             CancellationToken ct) =>
         {
-            if (!ComunicadosEspeciaisAccess.CanManageTemplates(ctx.User))
+            if (!ComunicadosEspeciaisAccess.CanManageTemplates(ctx))
                 return Results.Forbid();
 
             try
@@ -252,7 +252,7 @@ public static class ComunicadosEspeciaisTemplateEndpoints
             IComunicadosEspeciaisTemplateService svc,
             CancellationToken ct) =>
         {
-            if (!ComunicadosEspeciaisAccess.CanManageTemplates(ctx.User))
+            if (!ComunicadosEspeciaisAccess.CanManageTemplates(ctx))
                 return Results.Forbid();
 
             try
@@ -272,7 +272,7 @@ public static class ComunicadosEspeciaisTemplateEndpoints
             IComunicadosEspeciaisTemplateService svc,
             CancellationToken ct) =>
         {
-            if (!ComunicadosEspeciaisAccess.CanManageTemplates(ctx.User))
+            if (!ComunicadosEspeciaisAccess.CanManageTemplates(ctx))
                 return Results.Forbid();
 
             if (!ctx.Request.HasFormContentType)

@@ -1,0 +1,86 @@
+﻿=== Cruzamento JSON x LogsSendgrid 2025 ===
+
+--- N7335472 (ref carimbo ~ 2025-06-13) ---
+JSON eventos: [bounce@2025-06-13 08:24:45; processed@2025-06-13 08:24:45]
+Logs: nenhum hit em 1 arquivo(s) (pastas: 062025)
+
+--- N7443153 (ref carimbo ~ 2025-07-31) ---
+JSON eventos: [delivered@2025-07-31 09:46:58]
+Logs SendGrid (1 arqs): [processed@2025-07-31 09:46:56; processed@2025-07-31 09:46:57; delivered@2025-07-31 09:46:58; delivered@2025-07-31 09:46:59]
+>>> OK: certificavel no log e no JSON
+
+--- N7382918 (ref carimbo ~ 2025-07-01) ---
+JSON eventos: []
+Logs: nenhum hit em 2 arquivo(s) (pastas: 072025)
+
+--- N7315348 (ref carimbo ~ 2025-06-05) ---
+JSON eventos: [dropped@2025-06-05 11:13:10]
+Logs SendGrid (1 arqs): [dropped@2025-06-05 11:13:10]
+>>> Sem delivered/open/click nem no log do periodo
+
+--- N7315052 (ref carimbo ~ 2025-06-05) ---
+JSON eventos: [dropped@2025-06-05 11:07:33]
+Logs SendGrid (1 arqs): [dropped@2025-06-05 11:07:33]
+>>> Sem delivered/open/click nem no log do periodo
+
+--- N6958522 (ref carimbo ~ ?) ---
+JSON: ausente em storage
+Logs: omitido (sem JSON/carimbo — busca em 5 meses levaria horas; validar remessa ou SQL)
+
+--- N6964958 (ref carimbo ~ ?) ---
+JSON: ausente em storage
+Logs: omitido (sem JSON/carimbo — busca em 5 meses levaria horas; validar remessa ou SQL)
+
+--- N6903611 (ref carimbo ~ ?) ---
+JSON: ausente em storage
+Logs: omitido (sem JSON/carimbo — busca em 5 meses levaria horas; validar remessa ou SQL)
+
+--- N6903026 (ref carimbo ~ ?) ---
+JSON: ausente em storage
+Logs: omitido (sem JSON/carimbo — busca em 5 meses levaria horas; validar remessa ou SQL)
+
+--- N6988955 (ref carimbo ~ ?) ---
+JSON: ausente em storage
+Logs: omitido (sem JSON/carimbo — busca em 5 meses levaria horas; validar remessa ou SQL)
+
+--- N6981221 (ref carimbo ~ ?) ---
+JSON: ausente em storage
+Logs: omitido (sem JSON/carimbo — busca em 5 meses levaria horas; validar remessa ou SQL)
+
+--- N7515605 (ref carimbo ~ 2025-08-13) ---
+JSON eventos: [bounce@2025-08-13 18:30:52; processed@2025-08-13 18:30:52]
+Logs SendGrid (1 arqs): [bounce@2025-08-13 18:30:52; processed@2025-08-13 18:30:52]
+>>> Sem delivered/open/click nem no log do periodo
+
+--- N7440960 (ref carimbo ~ 2025-07-31) ---
+JSON eventos: [delivered@2025-07-31 08:28:41]
+Logs SendGrid (1 arqs): [processed@2025-07-31 08:28:39; processed@2025-07-31 08:28:40; delivered@2025-07-31 08:28:41]
+>>> OK: certificavel no log e no JSON
+
+--- N7439919 (ref carimbo ~ 2025-07-31) ---
+JSON eventos: [delivered@2025-07-31 07:50:29]
+Logs SendGrid (1 arqs): [processed@2025-07-31 07:50:28; processed@2025-07-31 07:50:29; delivered@2025-07-31 07:50:29]
+>>> OK: certificavel no log e no JSON
+
+--- N7521133 (ref carimbo ~ 2025-08-21) ---
+JSON eventos: [bounce@2025-08-21 08:34:29; processed@2025-08-21 08:34:29]
+Logs SendGrid (1 arqs): [processed@2025-08-21 08:34:29; bounce@2025-08-21 08:34:29]
+>>> Sem delivered/open/click nem no log do periodo
+
+--- N6927365 (ref carimbo ~ ?) ---
+JSON: ausente em storage
+Logs: omitido (sem JSON/carimbo — busca em 5 meses levaria horas; validar remessa ou SQL)
+
+--- N6950666 (ref carimbo ~ ?) ---
+JSON: ausente em storage
+Logs: omitido (sem JSON/carimbo — busca em 5 meses levaria horas; validar remessa ou SQL)
+
+--- N6939426 (ref carimbo ~ ?) ---
+JSON: ausente em storage
+Logs: omitido (sem JSON/carimbo — busca em 5 meses levaria horas; validar remessa ou SQL)
+
+--- N7443000 (ref carimbo ~ 2025-07-31) ---
+JSON eventos: [delivered@2025-07-31 09:40:22]
+Logs SendGrid (1 arqs): [processed@2025-07-31 09:40:20; processed@2025-07-31 09:40:21; delivered@2025-07-31 09:40:21; delivered@2025-07-31 09:40:22]
+>>> OK: certificavel no log e no JSON
+

@@ -40,6 +40,15 @@ public sealed class ComunicadosEspeciaisEmailQueuePublisher
 
     public bool IsConfigured { get; }
 
+    public string QueueBlobPathFor(string codigo)
+        => QueueBlobPathFor(codigo, CurrentDateKey());
+
+    public string QueueBlobPathFor(string codigo, string dateKey)
+        => $"{_destPrefix}C/{dateKey}/{codigo}.JSON";
+
+    private static string CurrentDateKey()
+        => DateTimeOffset.Now.ToOffset(TimeSpan.FromHours(-3)).ToString("yyyyMMdd", CultureInfo.InvariantCulture);
+
     public async Task<string> PublishAsync(
         byte[] sendGridJsonBytes,
         string codigo,
@@ -51,9 +60,8 @@ public sealed class ComunicadosEspeciaisEmailQueuePublisher
             throw new InvalidOperationException(
                 "AzureStorage:ConnectionString aponta para emulador local (127.0.0.1:10000). " +
                 "Use a connection string da conta globalf/repositorio ou AzureFiles:ConnectionString.");
-        var dateKey = DateTimeOffset.Now.ToOffset(TimeSpan.FromHours(-3)).ToString("yyyyMMdd", CultureInfo.InvariantCulture);
-        var fileName = codigo + ".JSON";
-        var blobName = $"{_destPrefix}C/{dateKey}/{fileName}";
+        var dateKey = CurrentDateKey();
+        var blobName = QueueBlobPathFor(codigo, dateKey);
 
         var container = new BlobContainerClient(_storageConnectionString, _containerName);
         await container.CreateIfNotExistsAsync(PublicAccessType.None, cancellationToken: ct);

@@ -10,4 +10,8 @@ public sealed record ComunicadosEspeciaisContactInfo(
     string? Bairro,
     string? Cidade,
     string? Uf,
-    string? Cep);
+    string? Cep)
+{
+    public ComunicadosEspeciaisContactInfo WithoutWhatsApp() =>
+        this with { Whatsapp1 = null, Whatsapp2 = null };
+}

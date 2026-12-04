@@ -18,6 +18,7 @@ public sealed class ComunicadosEspeciaisImportService : IComunicadosEspeciaisImp
     private readonly int _maxRows;
     private readonly int _maxFileBytes;
     private readonly string _blobPrefix;
+    private readonly string _contentRoot;
 
     public ComunicadosEspeciaisImportService(
         IConfiguration configuration,
@@ -34,6 +35,7 @@ public sealed class ComunicadosEspeciaisImportService : IComunicadosEspeciaisImp
         _releaseService = releaseService;
         _certificatePdfService = certificatePdfService;
         _templateService = templateService;
+        _contentRoot = env.ContentRootPath;
         var webRoot = env.WebRootPath ?? Path.Combine(env.ContentRootPath, "wwwroot");
 
         string GetCfg(string key, string? fallbackSectionKey = null)
@@ -49,7 +51,7 @@ public sealed class ComunicadosEspeciaisImportService : IComunicadosEspeciaisImp
             _htmlOutDir = Path.Combine(webRoot, "resources", "cert");
         try { Directory.CreateDirectory(_htmlOutDir); } catch { }
 
-        _maxRows = Math.Max(1, configuration.GetValue("ComunicadosEspeciaisImport:MaxRows", 1000));
+        _maxRows = Math.Max(1, configuration.GetValue("ComunicadosEspeciaisImport:MaxRows", 10000));
         _maxFileBytes = Math.Max(1024, configuration.GetValue("ComunicadosEspeciaisImport:MaxFileBytes", 5 * 1024 * 1024));
         _blobPrefix = configuration.GetSection("ComunicadosEspeciaisImport:BlobPrefix").Value?.Trim().Trim('/')
             ?? "COMUNICADOS/IMPORT/DRAFT";
@@ -109,16 +111,19 @@ public sealed class ComunicadosEspeciaisImportService : IComunicadosEspeciaisImp
         var hash = SHA256.HashData(fileBytes);
 
         await _blobService.UploadAsync(blobPath, fileBytes, ct);
+        await ComunicadosEspeciaisDraftLocalCache.SaveAsync(_contentRoot, draftId, fileBytes, ct);
 
         var connectionString = _configuration.GetConnectionString("DefaultConnection")
             ?? throw new InvalidOperationException("ConnectionStrings:DefaultConnection nao configurada.");
 
         await using var cn = new SqlConnection(connectionString);
-        await cn.ExecuteAsync(new CommandDefinition(@"
+        var hasDraftTimestamp = await ColumnExistsAsync(cn, "ComunicadoEspecial_ImportDraft", "UsaTimestamp", ct);
+        var usaTimestamp = activeTemplate.UsaTimestamp;
+        await cn.ExecuteAsync(new CommandDefinition($@"
 INSERT INTO dbo.ComunicadoEspecial_ImportDraft
-    (DraftId, Tipo, FileName, BlobPath, Status, [RowCount], ImportedBy, ImportedAt, FileHash)
+    (DraftId, Tipo, FileName, BlobPath, Status, [RowCount], ImportedBy, ImportedAt, FileHash{(hasDraftTimestamp ? ", UsaTimestamp" : "")})
 VALUES
-    (@DraftId, @Tipo, @FileName, @BlobPath, 'Draft', @TotalRows, @ImportedBy, SYSUTCDATETIME(), @FileHash);",
+    (@DraftId, @Tipo, @FileName, @BlobPath, 'Draft', @TotalRows, @ImportedBy, SYSUTCDATETIME(), @FileHash{(hasDraftTimestamp ? ", @UsaTimestamp" : "")});",
             new
             {
                 DraftId = draftId,
@@ -127,7 +132,8 @@ VALUES
                 BlobPath = blobPath,
                 TotalRows = validation.Rows.Count,
                 ImportedBy = importedBy,
-                FileHash = hash
+                FileHash = hash,
+                UsaTimestamp = usaTimestamp
             },
             cancellationToken: ct));
 
@@ -138,7 +144,8 @@ VALUES
             "Draft",
             validation.Rows.Count,
             importedBy,
-            DateTime.UtcNow);
+            DateTime.UtcNow,
+            UsaTimestamp: usaTimestamp);
 
         return (new ImportUploadResult(dto), Array.Empty<string>());
     }
@@ -150,7 +157,10 @@ VALUES
             return null;
 
         await using var cn = new SqlConnection(connectionString);
-        return await cn.QueryFirstOrDefaultAsync<ImportDraftDto>(new CommandDefinition(@"
+        var timestampSelect = await ColumnExistsAsync(cn, "ComunicadoEspecial_ImportDraft", "UsaTimestamp", ct)
+            ? "UsaTimestamp"
+            : "CAST(1 AS bit) AS UsaTimestamp";
+        return await cn.QueryFirstOrDefaultAsync<ImportDraftDto>(new CommandDefinition($@"
 SELECT
     DraftId,
     Tipo,
@@ -158,11 +168,34 @@ SELECT
     Status,
     [RowCount] AS TotalRows,
     ImportedBy,
-    ImportedAt
+    ImportedAt,
+    ReleaseProcessed,
+    ReleaseLoteId,
+    ReleaseError,
+    ReleaseStartedAt,
+    ReleaseCompletedAt,
+    {timestampSelect}
 FROM dbo.ComunicadoEspecial_ImportDraft
 WHERE DraftId = @DraftId;",
             new { DraftId = draftId },
             cancellationToken: ct));
+    }
+
+    private static async Task<bool> ColumnExistsAsync(
+        SqlConnection cn,
+        string table,
+        string column,
+        CancellationToken ct)
+    {
+        var exists = await cn.ExecuteScalarAsync<int?>(new CommandDefinition(@"
+SELECT TOP 1 1
+FROM INFORMATION_SCHEMA.COLUMNS
+WHERE TABLE_SCHEMA = 'dbo'
+  AND TABLE_NAME = @table
+  AND COLUMN_NAME = @column;",
+            new { table, column },
+            cancellationToken: ct));
+        return exists.HasValue;
     }
 
     public async Task<bool> CancelDraftAsync(Guid draftId, CancellationToken ct)
@@ -183,6 +216,7 @@ WHERE DraftId = @DraftId;",
             return false;
 
         await _blobService.DeleteIfExistsAsync(blobPath, ct);
+        ComunicadosEspeciaisDraftLocalCache.Delete(_contentRoot, draftId);
         ComunicadosEspeciaisPreviewPdfCleanup.CleanupDraftArtifacts(draftId, _htmlOutDir);
         ComunicadosEspeciaisPreviewPdfCleanup.CleanupSharedConversionArtifacts(_htmlOutDir);
 
@@ -216,13 +250,19 @@ WHERE DraftId = @DraftId;",
         if (string.IsNullOrWhiteSpace(blobPath))
             return null;
 
-        await using var stream = await _blobService.TryDownloadAsync(blobPath, ct);
-        if (stream is null)
-            return null;
+        var bytes = await ComunicadosEspeciaisDraftLocalCache.TryReadAsync(_contentRoot, draftId, ct);
+        if (bytes is not { Length: > 0 })
+        {
+            await using var stream = await _blobService.TryDownloadAsync(blobPath, ct);
+            if (stream is null)
+                return null;
 
-        using var ms = new MemoryStream();
-        await stream.CopyToAsync(ms, ct);
-        var bytes = ms.ToArray();
+            using var ms = new MemoryStream();
+            await stream.CopyToAsync(ms, ct);
+            bytes = ms.ToArray();
+            if (bytes.Length > 0)
+                await ComunicadosEspeciaisDraftLocalCache.SaveAsync(_contentRoot, draftId, bytes, ct);
+        }
         var normalizedTarget = ComunicadosEspeciaisImportValidator.NormalizeImportTarget(draft.Tipo)
             ?? draft.Tipo;
         var sheetKey = ComunicadosEspeciaisImportValidator.SheetReadKey(normalizedTarget);
@@ -249,10 +289,14 @@ WHERE DraftId = @DraftId;",
         return pdfBytes is { Length: > 0 } ? pdfBytes : null;
     }
 
-    public Task<(ImportReleaseResult? Result, IReadOnlyList<string> Errors)> ReleaseDraftAsync(
+    public Task<(ImportReleaseEnqueueResult? Result, IReadOnlyList<string> Errors)> EnqueueReleaseAsync(
         Guid draftId,
         string releasedBy,
         bool allowDuplicateSourceHash,
+        bool emailOnly,
         CancellationToken ct) =>
-        _releaseService.ReleaseDraftAsync(draftId, releasedBy, allowDuplicateSourceHash, ct);
+        _releaseService.EnqueueReleaseAsync(draftId, releasedBy, allowDuplicateSourceHash, emailOnly, ct);
+
+    public Task<ComunicadosEspeciaisStampProgress?> GetStampProgressAsync(long loteId, CancellationToken ct) =>
+        ComunicadosEspeciaisStampRowProcessor.GetProgressAsync(_configuration, loteId, ct);
 }

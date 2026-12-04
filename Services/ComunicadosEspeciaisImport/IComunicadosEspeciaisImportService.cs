@@ -12,9 +12,11 @@ public interface IComunicadosEspeciaisImportService
     Task<ImportDraftDto?> GetDraftAsync(Guid draftId, CancellationToken ct);
     Task<bool> CancelDraftAsync(Guid draftId, CancellationToken ct);
     Task<byte[]?> GeneratePreviewPdfAsync(Guid draftId, CancellationToken ct);
-    Task<(ImportReleaseResult? Result, IReadOnlyList<string> Errors)> ReleaseDraftAsync(
+    Task<(ImportReleaseEnqueueResult? Result, IReadOnlyList<string> Errors)> EnqueueReleaseAsync(
         Guid draftId,
         string releasedBy,
         bool allowDuplicateSourceHash,
+        bool emailOnly,
         CancellationToken ct);
+    Task<ComunicadosEspeciaisStampProgress?> GetStampProgressAsync(long loteId, CancellationToken ct);
 }

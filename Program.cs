@@ -1,4 +1,4 @@
-﻿using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.IdentityModel.Tokens;
 using System.Text;
 using System.IdentityModel.Tokens.Jwt;
@@ -13,6 +13,7 @@ using Microsoft.OpenApi.Models;
 using SendDoc.Api.Services;
 using SendDoc.Api.Services.ComunicadosEspeciaisImport;
 using SendDoc.Api.Services.ComunicadosEspeciaisSequence;
+using SendDoc.Api.Services.Telegramas;
 using SendDoc.Api.Services.ProcessAnalysis;
 using SendDoc.Api.Services.RecuperaDev;
 using SendDoc.Api.Services.HapvidaBoletos;
@@ -21,9 +22,32 @@ using Microsoft.AspNetCore.Http.Extensions;
 using System.Security.Cryptography;
 using System.Globalization;
 using System.Net;
+using System.Net.Http.Headers;
+using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 
 using iText.Kernel.Pdf;
+
+const string NotificacaoEmailScopeSql = @"
+  (
+    NULLIF(LTRIM(RTRIM(e.Produto)), N'') = N'Notificacao'
+ OR LEFT(LTRIM(RTRIM(e.X_Id_Message)), 1) = N'N'
+  )";
+
+const string NotificacaoItemActionableReasonSql = @"
+(
+     NULLIF(LTRIM(RTRIM(ri.SendGridReason)), N'') IS NOT NULL
+ AND NOT (
+       e.StatusEnvio IN (12, 13, 14)
+   AND ISNULL(ecm.Status, N'') = N'Sent'
+   AND ri.Status IN (N'Skipped', N'DryRun')
+ )
+ AND ri.SendGridReason NOT IN (
+       N'StatusEnvio entregue/aberto/clicou; reenvio nao aplicavel.',
+       N'Concluido: StatusEnvio final e fila Sent.'
+ )
+)";
+
 var builder = WebApplication.CreateBuilder(args);
 builder.Configuration.AddJsonFile("appsettings.local.json", optional: true, reloadOnChange: true);
 // Registra apenas um scheduler para evitar concorrÃªncia dupla
@@ -127,6 +151,17 @@ builder.Services.AddSingleton<SendDoc.Api.Services.ComunicadosEspeciaisImport.Co
 builder.Services.AddScoped<SendDoc.Api.Services.ComunicadosEspeciaisImport.ComunicadosEspeciaisBatchRenderer>();
 builder.Services.AddScoped<SendDoc.Api.Services.ComunicadosEspeciaisImport.ComunicadosEspeciaisImportReleaseService>();
 builder.Services.AddScoped<SendDoc.Api.Services.ComunicadosEspeciaisImport.IComunicadosEspeciaisImportService, SendDoc.Api.Services.ComunicadosEspeciaisImport.ComunicadosEspeciaisImportService>();
+builder.Services.AddHostedService<SendDoc.Api.Services.ComunicadosEspeciaisImport.ComunicadosEspeciaisImportReleaseBackgroundService>();
+builder.Services.AddScoped<ITelegramaTemplateService, TelegramaTemplateService>();
+builder.Services.AddScoped<TelegramaSendService>();
+builder.Services.AddScoped<TelegramaWhatsAppService>();
+builder.Services.AddScoped<TelegramaWhatsAppInboundService>();
+builder.Services.AddScoped<TelegramaCertificateService>();
+builder.Services.AddScoped<BoletoLaudoService>();
+builder.Services.AddSingleton<BoletoDownloadGuard>();
+builder.Services.AddSingleton<PortalUserEventLogger>();
+builder.Services.AddHostedService<PortalDailyDigestHostedService>();
+builder.Services.AddHostedService<TelegramaWhatsAppReconcileHostedService>();
 builder.Services.AddScoped<ITwilioWhatsAppService, TwilioWhatsAppService>();
 builder.Services.AddScoped<IEvolutionWhatsAppService, EvolutionWhatsAppService>();
 builder.Services.AddSingleton<IRecuperaDevService, RecuperaDevService>();
@@ -142,6 +177,19 @@ builder.Services.AddSingleton<IHapvidaBoletoEntradaPreprocessor, HapvidaBoletoEn
 builder.Services.AddSingleton<HapvidaBoletoGhostscriptConverter>();
 builder.Services.AddSingleton<IHapvidaBoletoMontaBuilder, HapvidaBoletoMontaBuilder>();
 builder.Services.AddScoped<IHapvidaBoletosPdfService, HapvidaBoletosPdfService>();
+builder.Services.AddSingleton<BoletoFuroQuery>();
+builder.Services.AddSingleton<BoletoFuroWorkerStatus>();
+builder.Services.Configure<HapvidaGraficaOptions>(builder.Configuration.GetSection(HapvidaGraficaOptions.SectionName));
+builder.Services.AddHttpClient<IHapvidaGraficaClient, HapvidaGraficaClient>();
+builder.Services.Configure<NotificacaoIn11HapvidaOptions>(builder.Configuration.GetSection(NotificacaoIn11HapvidaOptions.SectionName));
+builder.Services.AddScoped<INotificacaoIn11HapvidaService, NotificacaoIn11HapvidaService>();
+builder.Services.AddHostedService<NotificacaoIn11HapvidaScheduler>();
+builder.Services.AddHostedService<SendDoc.Api.Services.Expedicao.ExpedicaoArWorker>();
+builder.Services.AddHostedService<SendDoc.Api.Services.Expedicao.ExpedicaoRetornoNotificacaoWorker>();
+builder.Services.AddScoped<IHapvidaRemessaAprovacaoService, HapvidaRemessaAprovacaoService>();
+builder.Services.AddHostedService<HapvidaGraficaStatusPollHostedService>();
+builder.Services.AddScoped<SendDoc.Api.Services.HapvidaNotificacao.INotificacaoRemessaAprovacaoService, SendDoc.Api.Services.HapvidaNotificacao.NotificacaoRemessaAprovacaoService>();
+builder.Services.AddSingleton<SendDoc.Api.Services.HapvidaNotificacao.NotificacaoIn11DownloadService>();
 
 var webRootForDink = builder.Environment.WebRootPath
     ?? Path.Combine(builder.Environment.ContentRootPath, "wwwroot");
@@ -380,7 +428,7 @@ app.MapGet("/weatherforecast", () =>
 .WithName("GetWeatherForecast")
 .WithOpenApi();
 
-app.MapPost("/api/login", async (LoginRequest login, IConfiguration config) =>
+app.MapPost("/api/login", async (LoginRequest login, HttpContext ctx, IConfiguration config, PortalUserEventLogger portalEvents) =>
 {
     var connectionString = config.GetConnectionString("DefaultConnection");
 
@@ -400,7 +448,7 @@ app.MapPost("/api/login", async (LoginRequest login, IConfiguration config) =>
         var tokenHandler = new JwtSecurityTokenHandler();
         // Define role e empresaId com base na tabela Senha
         var nivel = (int?)usuario?.Senha_Nivel ?? 1;
-        var role = nivel == 0 ? "admin" : "operadora";
+        var role = nivel == 0 ? "admin" : nivel == 4 ? "telegrama" : nivel == 6 ? "expedicao" : "operadora";
         int? empresaId = (int?)usuario?.Cliente_Id;
 
         var claims = new List<Claim>
@@ -410,6 +458,8 @@ app.MapPost("/api/login", async (LoginRequest login, IConfiguration config) =>
             new Claim("nivel", nivel.ToString(CultureInfo.InvariantCulture))
         };
         if (empresaId.HasValue) claims.Add(new Claim("empresaId", empresaId.Value.ToString()));
+        if (nivel == 0 || ComunicadosEspeciaisAccess.IsTemplateEditorEmail(login.User, config))
+            claims.Add(new Claim("canManageComunicadoTemplates", "true"));
 
         var tokenDescriptor = new SecurityTokenDescriptor
         {
@@ -422,9 +472,11 @@ app.MapPost("/api/login", async (LoginRequest login, IConfiguration config) =>
         var token = tokenHandler.CreateToken(tokenDescriptor);
         var jwtToken = tokenHandler.WriteToken(token);
 
+        await portalEvents.LogAsync(ctx, PortalUserEventLogger.LoginOk, userName: login.User, ct: ctx.RequestAborted);
         return Results.Ok(new { token = jwtToken });
     }
 
+    await portalEvents.LogAsync(ctx, PortalUserEventLogger.LoginFail, userName: login.User, ct: ctx.RequestAborted);
     return Results.Unauthorized();
 });
 
@@ -433,6 +485,13 @@ static int? GetEmpresaIdClaim(ClaimsPrincipal user)
 {
     var v = user?.FindFirst("empresaId")?.Value;
     return int.TryParse(v, out var id) ? id : (int?)null;
+}
+
+static bool CanSeeAllOperadoras(ClaimsPrincipal? user)
+{
+    if (user?.IsInRole("admin") == true)
+        return true;
+    return user?.FindFirst("nivel")?.Value == "4";
 }
 
 app.MapPost("/esqueci-senha", async (HttpRequest req) =>
@@ -481,6 +540,7 @@ app.MapPost("/api/notificacoes/{xIdMessage}/certificado", async (
     IAzureBlobService blobSvc,
     ICertificateService certSvc,
     ILoggerFactory loggerFactory,
+    PortalUserEventLogger portalEvents,
     string? codigo,
     CancellationToken ct) =>
 {
@@ -531,6 +591,7 @@ app.MapPost("/api/notificacoes/{xIdMessage}/certificado", async (
 
     var fileName = $"certificado_{codigoVal}_{DateTime.UtcNow:yyyyMMddHHmmss}.pdf";
     ctx.Response.Headers["Content-Disposition"] = $"attachment; filename=\"{fileName}\"";
+    await portalEvents.LogAsync(ctx, PortalUserEventLogger.CertificadoDownload, detail: "xid=" + TruncPortalDetail(xIdMessage), ct: ct);
     return Results.File(pdf, "application/pdf", fileName);
 
     static string SafeString(object? o) => (o?.ToString() ?? string.Empty).Trim();
@@ -643,6 +704,7 @@ app.MapPost("/api/notificacoes/certificado", async (
     IAzureBlobService blobSvc,
     ICertificateService certSvc,
     ILoggerFactory loggerFactory,
+    PortalUserEventLogger portalEvents,
     CancellationToken ct) =>
 {
     var logger = loggerFactory.CreateLogger("NotificacaoCertificado");
@@ -686,6 +748,7 @@ app.MapPost("/api/notificacoes/certificado", async (
 
         var fileName = $"certificado_{notif}_{DateTime.UtcNow:yyyyMMddHHmmss}.pdf";
         ctx.Response.Headers["Content-Disposition"] = $"attachment; filename=\"{fileName}\"";
+        await portalEvents.LogAsync(ctx, PortalUserEventLogger.CertificadoDownload, detail: "notif=" + TruncPortalDetail(notif), ct: ct);
         return Results.File(pdf, "application/pdf", fileName);
     }
     catch (NotificationDatabaseAccessException ex)
@@ -707,6 +770,7 @@ app.MapPost("/api/notificacoes/certificado/email", async (
     IAzureBlobService blobSvc,
     ICertificateService certSvc,
     ILoggerFactory loggerFactory,
+    PortalUserEventLogger portalEvents,
     CancellationToken ct) =>
 {
     var logger = loggerFactory.CreateLogger("NotificacaoCertificado");
@@ -787,6 +851,7 @@ app.MapPost("/api/notificacoes/certificado/email", async (
                 statusCode: (int)response.StatusCode);
         }
 
+        await portalEvents.LogAsync(ctx, PortalUserEventLogger.CertificadoEmail, detail: "notif=" + TruncPortalDetail(notifNormalizada), ct: ct);
         return Results.Ok(new
         {
             message = "Email enviado com sucesso.",
@@ -824,20 +889,10 @@ app.MapGet("/api/obrigacoes/boleto/available", async (
     {
         var lookup = BuildBoletoLookupFromRequest(xid, vencimento);
         var candidates = BuildBoletoJsonCandidates(lookup, xid, vencimento, cfg);
-        AddBoletoJsonPathCandidate(candidates, jsonPath);
+        AddBoletoJsonPathCandidate(candidates, jsonPath, xid);
         var json = await TryLoadBoletoJsonAsync(cfg, candidates, xid, vencimento, logger, ct);
         if (json is null)
-            return Results.Ok(new
-            {
-                available = false,
-                reason = "json_nao_encontrado",
-                storage = BuildBoletoStorageDebugInfo(cfg),
-                directJsonPath = NormalizeBoletoJsonPathFromRequest(jsonPath),
-                candidates,
-                blobFolders = BuildBoletoBlobFolderCandidates(cfg, candidates),
-                blobPaths = BuildBoletoBlobPathCandidates(cfg, candidates),
-                blobSearchFolders = BuildBoletoBlobSearchPrefixes(cfg, xid, vencimento)
-            });
+            return Results.Ok(new { available = false, reason = "json_nao_encontrado" });
 
         var pdf = TryExtractPdfAttachmentFromJson(json.Bytes, out var reason);
         return Results.Ok(new { available = pdf is not null, reason = pdf is null ? reason : null });
@@ -856,6 +911,7 @@ app.MapPost("/api/obrigacoes/boleto", async (
     HttpContext ctx,
     IConfiguration cfg,
     IAzureBlobService fileSvc,
+    BoletoDownloadGuard downloadGuard,
     ILoggerFactory loggerFactory,
     CancellationToken ct) =>
 {
@@ -863,23 +919,18 @@ app.MapPost("/api/obrigacoes/boleto", async (
     if (string.IsNullOrWhiteSpace(xid))
         return Results.BadRequest(new { message = "xid_obrigatorio" });
 
+    var denied = await downloadGuard.AuthorizeAsync(ctx, xid, "download", ct);
+    if (denied is not null)
+        return denied;
+
     try
     {
         var lookup = BuildBoletoLookupFromRequest(xid, vencimento);
         var candidates = BuildBoletoJsonCandidates(lookup, xid, vencimento, cfg);
-        AddBoletoJsonPathCandidate(candidates, jsonPath);
+        AddBoletoJsonPathCandidate(candidates, jsonPath, xid);
         var json = await TryLoadBoletoJsonAsync(cfg, candidates, xid, vencimento, logger, ct);
         if (json is null)
-            return Results.NotFound(new
-            {
-                message = "Arquivo JSON do boleto nao encontrado no storage.",
-                storage = BuildBoletoStorageDebugInfo(cfg),
-                directJsonPath = NormalizeBoletoJsonPathFromRequest(jsonPath),
-                candidates,
-                blobFolders = BuildBoletoBlobFolderCandidates(cfg, candidates),
-                blobPaths = BuildBoletoBlobPathCandidates(cfg, candidates),
-                blobSearchFolders = BuildBoletoBlobSearchPrefixes(cfg, xid, vencimento)
-            });
+            return Results.NotFound(new { message = "Arquivo JSON do boleto nao encontrado no storage." });
 
         var pdf = TryExtractPdfAttachmentFromJson(json.Bytes, out var reason);
         if (pdf is null)
@@ -911,6 +962,83 @@ app.MapPost("/api/obrigacoes/boleto", async (
     catch (NotificationDatabaseAccessException ex)
     {
         logger.LogError(ex, "Boleto {XId}: falha ao consultar SQL", xid);
+        return Results.Problem(detail: ex.Message, statusCode: StatusCodes.Status503ServiceUnavailable);
+    }
+}).RequireAuthorization();
+
+app.MapPost("/api/obrigacoes/boleto/reenviar", async (
+    BoletoReenviarRequest? body,
+    HttpContext ctx,
+    IConfiguration cfg,
+    IHttpClientFactory httpFactory,
+    BoletoDownloadGuard downloadGuard,
+    ILoggerFactory loggerFactory,
+    CancellationToken ct) =>
+{
+    var logger = loggerFactory.CreateLogger("ObrigacaoBoleto");
+    var xid = body?.Xid?.Trim();
+    var email = body?.Email?.Trim();
+    var vencimento = body?.Vencimento;
+    var jsonPath = body?.JsonPath;
+
+    if (string.IsNullOrWhiteSpace(xid))
+        return Results.BadRequest(new { message = "xid_obrigatorio" });
+    if (!IsValidResendEmail(email))
+        return Results.BadRequest(new { message = "Informe um e-mail valido." });
+
+    var denied = await downloadGuard.AuthorizeAsync(ctx, xid, "reenviar", ct);
+    if (denied is not null)
+        return denied;
+
+    var apiKey = cfg["SendGrid:ApiKey"] ?? Environment.GetEnvironmentVariable("SENDGRID_API_KEY");
+    if (string.IsNullOrWhiteSpace(apiKey))
+        return Results.Problem("Envio de e-mail nao configurado no servidor.", statusCode: 500);
+
+    try
+    {
+        var lookup = BuildBoletoLookupFromRequest(xid, vencimento);
+        var candidates = BuildBoletoJsonCandidates(lookup, xid, vencimento, cfg);
+        AddBoletoJsonPathCandidate(candidates, jsonPath, xid);
+        var json = await TryLoadBoletoJsonAsync(cfg, candidates, xid, vencimento, logger, ct);
+        if (json is null)
+            return Results.NotFound(new { message = "Arquivo JSON do boleto nao encontrado no storage." });
+
+        byte[] payload;
+        try
+        {
+            payload = RewriteSendGridDestinationEmail(json.Bytes, email!);
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "Boleto {XId}: JSON invalido para reenvio", xid);
+            return Results.Json(new { message = "O JSON de envio nao pôde ser ajustado para o novo e-mail." },
+                statusCode: StatusCodes.Status422UnprocessableEntity);
+        }
+
+        using var req = new HttpRequestMessage(HttpMethod.Post, "https://api.sendgrid.com/v3/mail/send");
+        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
+        req.Content = new ByteArrayContent(payload);
+        req.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
+
+        var http = httpFactory.CreateClient();
+        http.Timeout = TimeSpan.FromMinutes(2);
+        using var resp = await http.SendAsync(req, ct);
+        var status = (int)resp.StatusCode;
+        if (status < 200 || status >= 300)
+        {
+            var errBody = await resp.Content.ReadAsStringAsync(ct);
+            if (errBody.Length > 400)
+                errBody = errBody[..400];
+            logger.LogWarning("Boleto {XId}: reenvio SendGrid HTTP {Status}. {Body}", xid, status, errBody);
+            return Results.Problem("Falha ao reenviar o boleto.", statusCode: 502);
+        }
+
+        logger.LogInformation("Boleto {XId}: reenvio HTTP {Status} json={Path}", xid, status, json.Path);
+        return Results.Ok(new { ok = true, email, jsonPath = json.Path });
+    }
+    catch (NotificationDatabaseAccessException ex)
+    {
+        logger.LogError(ex, "Boleto {XId}: falha ao consultar SQL no reenvio", xid);
         return Results.Problem(detail: ex.Message, statusCode: StatusCodes.Status503ServiceUnavailable);
     }
 }).RequireAuthorization();
@@ -991,7 +1119,7 @@ app.MapGet("/api/emails/resumo7dias", async (HttpContext ctx, IConfiguration con
         ORDER BY dia_mes";
 
     // Nota: se sua visÃ£o tiver coluna de cliente/empresa, aplique filtro aqui com base em GetEmpresaIdClaim
-    var isAdmin = ctx.User?.IsInRole("admin") == true;
+    var isAdmin = CanSeeAllOperadoras(ctx.User);
     var empresaId = GetEmpresaIdClaim(ctx.User);
     if (!isAdmin && empresaId.HasValue)
     {
@@ -1016,7 +1144,7 @@ app.MapGet("/api/emails/resumo30dias", async (HttpContext ctx, IConfiguration co
             falhas
         FROM Email_ResumoEnvio30Dias";
 
-    var isAdmin = ctx.User?.IsInRole("admin") == true;
+    var isAdmin = CanSeeAllOperadoras(ctx.User);
     var empresaId = GetEmpresaIdClaim(ctx.User);
     if (!isAdmin && empresaId.HasValue)
     {
@@ -1046,7 +1174,7 @@ app.MapGet("/api/emails/metricas", async (IConfiguration config) =>
 
 app.MapGet("/api/notificacoes/arquivos-status", async (HttpContext ctx, IConfiguration cfg) =>
 {
-    if (!ctx.User.IsInRole("admin"))
+    if (!CanSeeAllOperadoras(ctx.User))
         return Results.Forbid();
 
     var qs = ctx.Request.Query;
@@ -1060,7 +1188,151 @@ app.MapGet("/api/notificacoes/arquivos-status", async (HttpContext ctx, IConfigu
 
     await using var cn = new SqlConnection(cfg.GetConnectionString("DefaultConnection"));
 
-    const string filterSql = @"
+    // Processando (topo): IsProcessed=0 no snapshot + lotes so no pipeline (ex.: JSON gerado).
+    // Processados/Baixados (abaixo): IsProcessed=1 (IN11 baixado ou concluido sem IN11).
+
+    const string baseFromSql = @"
+FROM (
+    SELECT
+        s.Arquivo_Id,
+        s.Arquivo_Nome,
+        s.Total,
+        s.Sucesso,
+        s.Insucesso,
+        s.Processado,
+        s.Entregue,
+        s.Clique,
+        s.Aberto,
+        s.Bounce,
+        s.Adiado,
+        s.Descartado,
+        s.Resend,
+        s.Pendente,
+        s.ContagemOk,
+        COALESCE(portal.DtInicioProcesso, s.PrimeiroEnvio) AS PrimeiroEnvio,
+        COALESCE(portal.DtInicioProcesso, s.UltimoEnvio) AS UltimoEnvio,
+        s.BatchId,
+        s.ResendStatus,
+        s.ResendCompletedAt,
+        s.In11ReadyAt,
+        s.In11FilePath,
+        s.ResendQueued,
+        s.ResendSkipped,
+        s.IsProcessed,
+        p.PipelineStatus,
+        p.PipelineDetail,
+        p.UpdatedAt AS PipelineUpdatedAt,
+        CAST(1 AS bit) AS HasSnapshot
+    FROM dbo.Notificacao_Arquivo_Status s WITH (NOLOCK)
+    LEFT JOIN dbo.Notificacao_Arquivo_Pipeline p WITH (NOLOCK)
+        ON p.Arquivo_Nome = s.Arquivo_Nome
+    OUTER APPLY (
+        SELECT TOP 1
+            COALESCE(rap.DtLiberacaoEnvio, rap.DtAprovacao, rap.DtDownload) AS DtInicioProcesso
+        FROM dbo.Notificacao_Remessa_Arquivo ara WITH (NOLOCK)
+        INNER JOIN dbo.Notificacao_Remessa_Aprovacao rap WITH (NOLOCK)
+            ON rap.Id = ara.RemessaId
+        WHERE ara.TipoSaida = N'Email'
+          AND LTRIM(RTRIM(ara.NomeArquivo)) = LTRIM(RTRIM(s.Arquivo_Nome))
+    ) portal
+
+    UNION ALL
+
+    SELECT
+        COALESCE(p.Arquivo_Id, 0) AS Arquivo_Id,
+        p.Arquivo_Nome,
+        COALESCE(p.QtdPrevista, 0) AS Total,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+        CAST(NULL AS datetime2(3)) AS PrimeiroEnvio,
+        CAST(NULL AS datetime2(3)) AS UltimoEnvio,
+        CAST(NULL AS bigint) AS BatchId,
+        CAST(NULL AS nvarchar(32)) AS ResendStatus,
+        CAST(NULL AS datetime2(3)) AS ResendCompletedAt,
+        CAST(NULL AS datetime2(3)) AS In11ReadyAt,
+        CAST(NULL AS nvarchar(500)) AS In11FilePath,
+        0, 0,
+        CAST(0 AS bit) AS IsProcessed,
+        p.PipelineStatus,
+        p.PipelineDetail,
+        p.UpdatedAt AS PipelineUpdatedAt,
+        CAST(0 AS bit) AS HasSnapshot
+    FROM dbo.Notificacao_Arquivo_Pipeline p WITH (NOLOCK)
+    WHERE NOT EXISTS (
+        SELECT 1
+        FROM dbo.Notificacao_Arquivo_Status s2 WITH (NOLOCK)
+        WHERE s2.Arquivo_Nome = p.Arquivo_Nome
+           OR (p.Arquivo_Id IS NOT NULL AND s2.Arquivo_Id = p.Arquivo_Id)
+    )
+      AND p.PipelineStatus NOT IN (N'Processado', N'Erro')
+) x
+WHERE (
+        @q = N''
+     OR (@qId IS NOT NULL AND x.Arquivo_Id = @qId)
+     OR x.Arquivo_Nome LIKE N'%' + @q + N'%'
+      )
+  AND (
+        @section = N'all'
+     OR (@section = N'processing' AND (
+          (x.HasSnapshot = 1 AND x.IsProcessed = 0)
+       OR (x.HasSnapshot = 0 AND x.PipelineStatus IS NOT NULL)
+     ))
+     OR (@section = N'processed' AND x.HasSnapshot = 1 AND x.IsProcessed = 1)
+  )";
+
+    var param = new { q, qId, section, offset, pageSize };
+
+    try
+    {
+        var total = await cn.ExecuteScalarAsync<long>(
+            new CommandDefinition("SELECT COUNT(*) " + baseFromSql, param, commandTimeout: 15));
+        var items = await cn.QueryAsync(
+            new CommandDefinition(
+                @"SELECT
+    x.Arquivo_Id,
+    x.Arquivo_Nome,
+    x.Total,
+    x.Sucesso,
+    x.Insucesso,
+    x.Processado,
+    x.Entregue,
+    x.Clique,
+    x.Aberto,
+    x.Bounce,
+    x.Adiado,
+    x.Descartado,
+    x.Resend,
+    x.Pendente,
+    x.ContagemOk,
+    x.PrimeiroEnvio,
+    x.UltimoEnvio,
+    x.BatchId,
+    x.ResendStatus,
+    x.ResendCompletedAt,
+    x.In11ReadyAt,
+    x.In11FilePath,
+    x.ResendQueued,
+    x.ResendSkipped,
+    x.PipelineStatus,
+    x.PipelineDetail,
+    x.PipelineUpdatedAt
+" + baseFromSql + @"
+ORDER BY
+    COALESCE(x.PipelineUpdatedAt, x.In11ReadyAt, x.UltimoEnvio) DESC,
+    x.Arquivo_Id DESC
+OFFSET @offset ROWS FETCH NEXT @pageSize ROWS ONLY;",
+                param,
+                commandTimeout: 15));
+
+        var snapshotAt = await cn.ExecuteScalarAsync<DateTime?>(
+            new CommandDefinition(
+                "SELECT MAX(UpdatedAt) FROM dbo.Notificacao_Arquivo_Pipeline WITH (NOLOCK);",
+                commandTimeout: 5));
+
+        return Results.Ok(new { items, total, page, pageSize, snapshotAt, source = "pipeline+snapshot" });
+    }
+    catch (SqlException ex) when (ex.Number is 208 or 2812)
+    {
+        const string filterSql = @"
 FROM dbo.Notificacao_Arquivo_Status s WITH (NOLOCK)
 WHERE (
         @q = N''
@@ -1069,14 +1341,10 @@ WHERE (
       )
   AND (
         @section = N'all'
-     OR (@section = N'processed' AND s.IsProcessed = 1)
      OR (@section = N'processing' AND s.IsProcessed = 0)
+     OR (@section = N'processed' AND s.IsProcessed = 1)
   )";
 
-    var param = new { q, qId, section, offset, pageSize };
-
-    try
-    {
         var total = await cn.ExecuteScalarAsync<long>(
             new CommandDefinition("SELECT COUNT(*) " + filterSql, param, commandTimeout: 15));
         var items = await cn.QueryAsync(
@@ -1105,7 +1373,10 @@ WHERE (
     s.In11ReadyAt,
     s.In11FilePath,
     s.ResendQueued,
-    s.ResendSkipped
+    s.ResendSkipped,
+    CAST(NULL AS nvarchar(32)) AS PipelineStatus,
+    CAST(NULL AS nvarchar(500)) AS PipelineDetail,
+    CAST(NULL AS datetime2) AS PipelineUpdatedAt
 " + filterSql + @"
 ORDER BY s.Arquivo_Id DESC, s.UltimoEnvio DESC
 OFFSET @offset ROWS FETCH NEXT @pageSize ROWS ONLY;",
@@ -1119,21 +1390,6 @@ OFFSET @offset ROWS FETCH NEXT @pageSize ROWS ONLY;",
 
         return Results.Ok(new { items, total, page, pageSize, snapshotAt, source = "snapshot" });
     }
-    catch (SqlException ex) when (ex.Number is 208 or 2812)
-    {
-        return Results.Json(
-            new
-            {
-                items = Array.Empty<object>(),
-                total = 0L,
-                page,
-                pageSize,
-                snapshotAt = (DateTime?)null,
-                source = "missing",
-                message = "Snapshot ainda nao configurado. Execute sql/2026-06-17_create_notificacao_arquivo_status.sql no banco."
-            },
-            statusCode: StatusCodes.Status503ServiceUnavailable);
-    }
 }).RequireAuthorization();
 
 app.MapPost("/api/notificacoes/arquivos-status/refresh", async (
@@ -1141,7 +1397,7 @@ app.MapPost("/api/notificacoes/arquivos-status/refresh", async (
     NotificacaoStatusScheduler scheduler,
     IConfiguration cfg) =>
 {
-    if (!ctx.User.IsInRole("admin"))
+    if (!CanSeeAllOperadoras(ctx.User))
         return Results.Forbid();
 
     var full = string.Equals(ctx.Request.Query["full"], "1", StringComparison.OrdinalIgnoreCase);
@@ -1157,131 +1413,395 @@ app.MapPost("/api/notificacoes/arquivos-status/refresh", async (
 app.MapGet("/api/notificacoes/arquivos/{arquivoId:int}/in11", async (
     int arquivoId,
     HttpContext ctx,
-    IConfiguration cfg,
-    IAzureBlobService fileSvc,
+    SendDoc.Api.Services.HapvidaNotificacao.NotificacaoIn11DownloadService in11Dl,
+    IServiceScopeFactory scopeFactory,
     CancellationToken ct) =>
 {
-    if (!ctx.User.IsInRole("admin"))
+    if (!CanSeeAllOperadoras(ctx.User))
+        return Results.Forbid();
+
+    var regenerate = string.Equals(ctx.Request.Query["regenerate"], "true", StringComparison.OrdinalIgnoreCase);
+
+    SendDoc.Api.Services.HapvidaNotificacao.NotificacaoIn11DownloadResult result;
+    try
+    {
+        var downloaded = await in11Dl.DownloadAsync(arquivoId, regenerate, ct);
+        if (downloaded is null)
+            return Results.NotFound(new { message = "Lote de reenvio nao encontrado para este arquivo." });
+        result = downloaded;
+    }
+    catch (InvalidOperationException ex)
+    {
+        return Results.BadRequest(new { message = ex.Message });
+    }
+
+    if (!result.ServedFromCache && result.WrittenXIds.Count > 0)
+    {
+        var ids = result.WrittenXIds.ToList();
+        var batchId = result.BatchId;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await using var scope = scopeFactory.CreateAsyncScope();
+                var hapvida = scope.ServiceProvider.GetRequiredService<INotificacaoIn11HapvidaService>();
+                await hapvida.EnqueueAsync(ids, arquivoId, batchId, "PortalIn11Download", CancellationToken.None);
+            }
+            catch
+            {
+                // fila Hapvida e retentada pelo scheduler; nao bloqueia download
+            }
+        }, CancellationToken.None);
+    }
+
+    ctx.Response.Headers["X-IN11-Selected-Count"] = result.SelectedCount.ToString(CultureInfo.InvariantCulture);
+    ctx.Response.Headers["X-IN11-Written-Count"] = result.WrittenCount.ToString(CultureInfo.InvariantCulture);
+    ctx.Response.Headers["X-IN11-Missing-Count"] = result.MissingCount.ToString(CultureInfo.InvariantCulture);
+    ctx.Response.Headers["X-IN11-Served-From-Cache"] = result.ServedFromCache ? "1" : "0";
+    if (!result.ServedFromCache && result.WrittenXIds.Count > 0)
+        ctx.Response.Headers["X-IN11-Hapvida-Queued"] = "background";
+
+    return Results.Stream(new MemoryStream(result.Content), "text/plain; charset=utf-8", result.FileName);
+}).RequireAuthorization();
+
+static string TruncateHeader(string? value)
+    => string.IsNullOrEmpty(value) ? "" : (value.Length <= 200 ? value : value[..200]);
+
+app.MapGet("/api/notificacoes/arquivos/{arquivoId:int}", async (
+    int arquivoId,
+    HttpContext ctx,
+    IConfiguration cfg) =>
+{
+    if (!CanSeeAllOperadoras(ctx.User))
         return Results.Forbid();
 
     await using var cn = new SqlConnection(cfg.GetConnectionString("DefaultConnection"));
+
+    var header = await cn.QueryFirstOrDefaultAsync($@"
+SELECT TOP 1
+    s.Arquivo_Id,
+    s.Arquivo_Nome,
+    s.Total,
+    s.Sucesso,
+    s.Insucesso,
+    s.Processado,
+    s.Entregue,
+    s.Aberto,
+    s.Clique,
+    s.Bounce,
+    s.Adiado,
+    s.Descartado,
+    s.Resend,
+    s.Pendente,
+    s.ContagemOk,
+    COALESCE(portal.DtInicioProcesso, s.PrimeiroEnvio) AS PrimeiroEnvio,
+    COALESCE(portal.DtInicioProcesso, s.UltimoEnvio) AS UltimoEnvio,
+    s.BatchId,
+    s.ResendStatus,
+    s.ResendCompletedAt,
+    s.In11ReadyAt,
+    s.In11FilePath,
+    s.ResendQueued,
+    s.ResendSkipped,
+    s.IsProcessed,
+    s.UpdatedAt AS SnapshotAt
+FROM dbo.Notificacao_Arquivo_Status s WITH (NOLOCK)
+OUTER APPLY (
+    SELECT TOP 1
+        COALESCE(rap.DtLiberacaoEnvio, rap.DtAprovacao, rap.DtDownload) AS DtInicioProcesso
+    FROM dbo.Notificacao_Remessa_Arquivo ara WITH (NOLOCK)
+    INNER JOIN dbo.Notificacao_Remessa_Aprovacao rap WITH (NOLOCK)
+        ON rap.Id = ara.RemessaId
+    WHERE ara.TipoSaida = N'Email'
+      AND LTRIM(RTRIM(ara.NomeArquivo)) = LTRIM(RTRIM(s.Arquivo_Nome))
+) portal
+WHERE s.Arquivo_Id = @arquivoId;",
+        new { arquivoId },
+        commandTimeout: 15);
+
+    if (header is null)
+    {
+        header = await cn.QueryFirstOrDefaultAsync($@"
+SELECT TOP 1
+    ea.Arquivo_Id,
+    LTRIM(RTRIM(ea.Arquivo_Nome)) AS Arquivo_Nome,
+    COUNT(*) AS Total,
+    SUM(CASE WHEN e.StatusEnvio IN (12, 13, 14) THEN 1 ELSE 0 END) AS Sucesso,
+    SUM(CASE WHEN e.StatusEnvio BETWEEN 21 AND 29 THEN 1 ELSE 0 END) AS Insucesso,
+    SUM(CASE WHEN e.StatusEnvio = 11 THEN 1 ELSE 0 END) AS Processado,
+    SUM(CASE WHEN e.StatusEnvio = 12 THEN 1 ELSE 0 END) AS Entregue,
+    SUM(CASE WHEN e.StatusEnvio = 14 THEN 1 ELSE 0 END) AS Aberto,
+    SUM(CASE WHEN e.StatusEnvio = 13 THEN 1 ELSE 0 END) AS Clique,
+    SUM(CASE WHEN e.StatusEnvio = 21 THEN 1 ELSE 0 END) AS Bounce,
+    SUM(CASE WHEN e.StatusEnvio = 22 THEN 1 ELSE 0 END) AS Adiado,
+    SUM(CASE WHEN e.StatusEnvio = 23 THEN 1 ELSE 0 END) AS Descartado,
+    SUM(CASE WHEN e.StatusEnvio = 31 THEN 1 ELSE 0 END) AS Resend,
+    SUM(CASE WHEN e.StatusEnvio = 0 THEN 1 ELSE 0 END) AS Pendente,
+    CASE WHEN COUNT(*) = SUM(CASE WHEN e.StatusEnvio IN (0, 11, 12, 13, 14, 21, 22, 23, 24, 25, 26, 27, 28, 31) THEN 1 ELSE 0 END) THEN 1 ELSE 0 END AS ContagemOk,
+    MIN(e.dtEnvio) AS PrimeiroEnvio,
+    MAX(e.dtEnvio) AS UltimoEnvio,
+    CAST(NULL AS bigint) AS BatchId,
+    CAST(NULL AS nvarchar(32)) AS ResendStatus,
+    CAST(NULL AS datetime2(3)) AS ResendCompletedAt,
+    CAST(NULL AS datetime2(3)) AS In11ReadyAt,
+    CAST(NULL AS nvarchar(500)) AS In11FilePath,
+    CAST(NULL AS int) AS ResendQueued,
+    CAST(NULL AS int) AS ResendSkipped,
+    CAST(NULL AS bit) AS IsProcessed,
+    CAST(NULL AS datetime2(3)) AS SnapshotAt
+FROM dbo.Email_Arquivo ea WITH (NOLOCK)
+JOIN dbo.Emails e WITH (NOLOCK) ON e.Arquivo_id = ea.Arquivo_Id
+WHERE ea.Arquivo_Id = @arquivoId
+  AND {NotificacaoEmailScopeSql}
+GROUP BY ea.Arquivo_Id, ea.Arquivo_Nome;",
+            new { arquivoId },
+            commandTimeout: 30);
+    }
+
+    if (header is null)
+        return Results.NotFound(new { message = "Arquivo nao encontrado." });
+
     var batch = await cn.QueryFirstOrDefaultAsync(@"
 SELECT TOP 1
     b.BatchId,
-    b.Arquivo_Nome,
-    b.Status,
-    b.In11FilePath
+    b.Status AS ResendStatus,
+    b.ResendCompletedAt,
+    b.In11ReadyAt,
+    b.In11FilePath,
+    b.LastError
 FROM dbo.Notificacao_Resend_Batch b WITH (NOLOCK)
 WHERE b.Arquivo_Id = @arquivoId
 ORDER BY b.BatchId DESC;",
-        new { arquivoId });
+        new { arquivoId },
+        commandTimeout: 15);
 
-    if (batch is null)
-        return Results.NotFound(new { message = "Lote de reenvio nao encontrado para este arquivo." });
+    var statusBreakdown = (await cn.QueryAsync($@"
+SELECT
+    e.StatusEnvio,
+    es.nome AS StatusNome,
+    COUNT(*) AS Qtd
+FROM dbo.Emails e WITH (NOLOCK)
+LEFT JOIN dbo.Email_Status es WITH (NOLOCK) ON es.status = e.StatusEnvio
+WHERE e.Arquivo_id = @arquivoId
+  AND {NotificacaoEmailScopeSql}
+GROUP BY e.StatusEnvio, es.nome
+ORDER BY COUNT(*) DESC;",
+        new { arquivoId },
+        commandTimeout: 30)).ToList();
 
-    string batchStatus = batch.Status ?? "";
-    if (!string.Equals(batchStatus, "In11Ready", StringComparison.OrdinalIgnoreCase) &&
-        !string.Equals(batchStatus, "In11Generated", StringComparison.OrdinalIgnoreCase))
+    return Results.Ok(new { header, batch, statusBreakdown });
+}).RequireAuthorization();
+
+app.MapGet("/api/notificacoes/arquivos/{arquivoId:int}/itens", async (
+    int arquivoId,
+    HttpContext ctx,
+    IConfiguration cfg) =>
+{
+    if (!CanSeeAllOperadoras(ctx.User))
+        return Results.Forbid();
+
+    var qs = ctx.Request.Query;
+    var q = (qs["q"].ToString() ?? "").Trim();
+    var filterRaw = (qs["filter"].ToString() ?? "all").Trim().ToLowerInvariant();
+    var page = int.TryParse(qs["page"], out var p) && p > 0 ? p : 1;
+    var pageSize = int.TryParse(qs["pageSize"], out var ps) && ps > 0 ? Math.Min(ps, 500) : 200;
+    var offset = (page - 1) * pageSize;
+
+    var filterSql = filterRaw switch
     {
-        return Results.BadRequest(new { message = "IN11 ainda nao esta liberado para este arquivo." });
+        "errors" => $@"
+  AND (
+        e.StatusEnvio BETWEEN 21 AND 29
+     OR NULLIF(LTRIM(RTRIM(ecm.LastError)), N'') IS NOT NULL
+     OR {NotificacaoItemActionableReasonSql}
+  )",
+        "pending" => @"
+  AND (
+        e.StatusEnvio IN (0, 11)
+     OR ecm.Status IN (N'Pending', N'Error')
+  )",
+        "resend" => @"
+  AND (e.StatusEnvio = 31 OR ri.ItemId IS NOT NULL)",
+        "success" => @"
+  AND e.StatusEnvio IN (12, 13, 14)",
+        _ => ""
+    };
+
+    var baseFrom = $@"
+FROM dbo.Emails e WITH (NOLOCK)
+JOIN dbo.Email_Cliente ec WITH (NOLOCK) ON e.Email_Cliente_Id = ec.Id
+JOIN dbo.Email_Arquivo ea WITH (NOLOCK) ON e.Arquivo_id = ea.Arquivo_Id
+LEFT JOIN dbo.Email_Status es WITH (NOLOCK) ON es.status = e.StatusEnvio
+LEFT JOIN dbo.Email_Comunicado ecm WITH (NOLOCK) ON ecm.X_Id_Message = e.X_Id_Message
+LEFT JOIN dbo.Notificacao_Resend_Batch b WITH (NOLOCK) ON b.Arquivo_Id = ea.Arquivo_Id
+LEFT JOIN dbo.Notificacao_Resend_Item ri WITH (NOLOCK)
+       ON ri.BatchId = b.BatchId
+      AND ri.X_Id_Message = e.X_Id_Message
+      AND ri.dtVencimento = e.dtVencimento
+WHERE ea.Arquivo_Id = @arquivoId
+  AND {NotificacaoEmailScopeSql}
+  AND (
+        @q = N''
+     OR e.X_Id_Message LIKE N'%' + @q + N'%'
+     OR ec.codigo LIKE N'%' + @q + N'%'
+     OR ec.email LIKE N'%' + @q + N'%'
+     OR ec.nome LIKE N'%' + @q + N'%'
+  )
+{filterSql}";
+
+    await using var cn = new SqlConnection(cfg.GetConnectionString("DefaultConnection"));
+    var param = new { arquivoId, q, offset, pageSize };
+
+    var total = await cn.ExecuteScalarAsync<long>(
+        new CommandDefinition("SELECT COUNT(*) " + baseFrom, param, commandTimeout: 60));
+
+    var items = await cn.QueryAsync(
+        new CommandDefinition(
+            @"SELECT
+    e.X_Id_Message,
+    e.dtEnvio,
+    e.dtVencimento,
+    e.StatusEnvio,
+    es.nome AS StatusNome,
+    ec.codigo,
+    ec.email,
+    ec.nome,
+    ea.Arquivo_Nome,
+    ecm.Status AS FilaStatus,
+    ecm.LastError AS FilaErro,
+    ecm.Attempts AS FilaTentativas,
+    ri.Status AS ResendItemStatus,
+    ri.SendGridAction,
+    ri.SendGridReason,
+    ri.StatusOriginal,
+    ri.FinalStatus
+" + baseFrom + @"
+ORDER BY
+    CASE WHEN e.StatusEnvio BETWEEN 21 AND 29 THEN 0 ELSE 1 END,
+    e.dtEnvio DESC,
+    e.X_Id_Message DESC
+OFFSET @offset ROWS FETCH NEXT @pageSize ROWS ONLY;",
+            param,
+            commandTimeout: 60));
+
+    return Results.Ok(new { items, total, page, pageSize, filter = filterRaw });
+}).RequireAuthorization();
+
+app.MapGet("/api/notificacoes/arquivos/{arquivoId:int}/itens/export", async (
+    int arquivoId,
+    HttpContext ctx,
+    IConfiguration cfg) =>
+{
+    if (!CanSeeAllOperadoras(ctx.User))
+        return Results.Forbid();
+
+    var qs = ctx.Request.Query;
+    var q = (qs["q"].ToString() ?? "").Trim();
+    var filterRaw = (qs["filter"].ToString() ?? "all").Trim().ToLowerInvariant();
+
+    var filterSql = filterRaw switch
+    {
+        "errors" => $@"
+  AND (
+        e.StatusEnvio BETWEEN 21 AND 29
+     OR NULLIF(LTRIM(RTRIM(ecm.LastError)), N'') IS NOT NULL
+     OR {NotificacaoItemActionableReasonSql}
+  )",
+        "pending" => @"
+  AND (
+        e.StatusEnvio IN (0, 11)
+     OR ecm.Status IN (N'Pending', N'Error')
+  )",
+        "resend" => @"
+  AND (e.StatusEnvio = 31 OR ri.ItemId IS NOT NULL)",
+        "success" => @"
+  AND e.StatusEnvio IN (12, 13, 14)",
+        _ => ""
+    };
+
+    var sql = $@"
+SELECT
+    e.X_Id_Message,
+    e.dtEnvio,
+    e.dtVencimento,
+    e.StatusEnvio,
+    es.nome AS StatusNome,
+    ec.codigo,
+    ec.email,
+    ec.nome,
+    ea.Arquivo_Nome,
+    ecm.Status AS FilaStatus,
+    ecm.LastError AS FilaErro,
+    ecm.Attempts AS FilaTentativas,
+    ri.Status AS ResendItemStatus,
+    ri.SendGridAction,
+    ri.SendGridReason
+FROM dbo.Emails e WITH (NOLOCK)
+JOIN dbo.Email_Cliente ec WITH (NOLOCK) ON e.Email_Cliente_Id = ec.Id
+JOIN dbo.Email_Arquivo ea WITH (NOLOCK) ON e.Arquivo_id = ea.Arquivo_Id
+LEFT JOIN dbo.Email_Status es WITH (NOLOCK) ON es.status = e.StatusEnvio
+LEFT JOIN dbo.Email_Comunicado ecm WITH (NOLOCK) ON ecm.X_Id_Message = e.X_Id_Message
+LEFT JOIN dbo.Notificacao_Resend_Batch b WITH (NOLOCK) ON b.Arquivo_Id = ea.Arquivo_Id
+LEFT JOIN dbo.Notificacao_Resend_Item ri WITH (NOLOCK)
+       ON ri.BatchId = b.BatchId
+      AND ri.X_Id_Message = e.X_Id_Message
+      AND ri.dtVencimento = e.dtVencimento
+WHERE ea.Arquivo_Id = @arquivoId
+  AND {NotificacaoEmailScopeSql}
+  AND (
+        @q = N''
+     OR e.X_Id_Message LIKE N'%' + @q + N'%'
+     OR ec.codigo LIKE N'%' + @q + N'%'
+     OR ec.email LIKE N'%' + @q + N'%'
+     OR ec.nome LIKE N'%' + @q + N'%'
+  )
+{filterSql}
+ORDER BY
+    CASE WHEN e.StatusEnvio BETWEEN 21 AND 29 THEN 0 ELSE 1 END,
+    e.dtEnvio DESC,
+    e.X_Id_Message DESC;";
+
+    await using var cn = new SqlConnection(cfg.GetConnectionString("DefaultConnection"));
+    var rows = (await cn.QueryAsync(sql, new { arquivoId, q }, commandTimeout: 120)).ToList();
+
+    var arquivoNome = rows.FirstOrDefault()?.Arquivo_Nome as string;
+    if (string.IsNullOrWhiteSpace(arquivoNome))
+    {
+        arquivoNome = await cn.ExecuteScalarAsync<string>(
+            "SELECT TOP 1 Arquivo_Nome FROM dbo.Email_Arquivo WITH (NOLOCK) WHERE Arquivo_Id = @arquivoId;",
+            new { arquivoId }) ?? $"arquivo_{arquivoId}";
     }
 
-    string arquivoNome = batch.Arquivo_Nome ?? "";
-    var folderName = ExtractOriginalNotificationFolderName(arquivoNome);
-    if (string.IsNullOrWhiteSpace(folderName))
-        return Results.BadRequest(new { message = "Nome da pasta IN11 nao identificado para este arquivo." });
-
-    var rows = (await cn.QueryAsync<string>(@"
-SELECT DISTINCT src.X_Id_Message
-FROM (
-    SELECT e.X_Id_Message
-    FROM dbo.Emails e WITH (NOLOCK)
-    WHERE e.Arquivo_id = @arquivoId
-      AND (
-            NULLIF(LTRIM(RTRIM(e.Produto)), '') = 'Notificacao'
-         OR LEFT(LTRIM(RTRIM(e.X_Id_Message)), 1) = 'N'
-      )
-      AND (e.StatusEnvio = 11 OR e.StatusEnvio BETWEEN 21 AND 29)
-
-    UNION
-
-    SELECT i.X_Id_Message
-    FROM dbo.Notificacao_Resend_Item i WITH (NOLOCK)
-    LEFT JOIN dbo.Emails e WITH (NOLOCK) ON e.X_Id_Message = i.X_Id_Message AND e.dtVencimento = i.dtVencimento
-    WHERE i.BatchId = @batchId
-      AND (
-            (i.Status = 'Queued' AND (COALESCE(i.FinalStatus, e.StatusEnvio, i.StatusCurrent) = 11 OR COALESCE(i.FinalStatus, e.StatusEnvio, i.StatusCurrent) BETWEEN 21 AND 29))
-         OR (i.Status = 'Skipped' AND (i.StatusOriginal = 11 OR i.StatusOriginal BETWEEN 21 AND 29))
-         OR (i.Status NOT IN ('Queued', 'Skipped') AND (COALESCE(i.FinalStatus, e.StatusEnvio, i.StatusCurrent, i.StatusOriginal) = 11 OR COALESCE(i.FinalStatus, e.StatusEnvio, i.StatusCurrent, i.StatusOriginal) BETWEEN 21 AND 29))
-      )
-) src
-ORDER BY src.X_Id_Message;",
-        new { batchId = (long)batch.BatchId, arquivoId },
-        commandTimeout: 120)).ToList();
-
-    if (rows.Count == 0)
-        return Results.BadRequest(new { message = "Nao ha notificacoes processadas ou em insucesso para gerar IN11." });
-
-    var output = new MemoryStream();
-    var missing = new List<string>();
-
-    var wroteAny = false;
-    var writtenCount = 0;
-    foreach (var xIdRaw in rows)
+    static string CsvCell(object? value)
     {
-        var xId = (xIdRaw ?? "").Trim();
-        if (string.IsNullOrWhiteSpace(xId))
-            continue;
-
-        var path = $"/IN11/{folderName}/{xId}.TXT";
-        await using var input = await fileSvc.TryDownloadAsync(path, ct);
-        if (input is null)
-        {
-            missing.Add(path);
-            continue;
-        }
-
-        await using var normalized = new MemoryStream();
-        await input.CopyToAsync(normalized, ct);
-        var bytes = normalized.ToArray();
-        var length = bytes.Length;
-        while (length > 0 && (bytes[length - 1] == (byte)'\r' || bytes[length - 1] == (byte)'\n'))
-            length--;
-
-        if (length == 0)
-            continue;
-
-        if (wroteAny)
-        {
-            output.WriteByte((byte)'\r');
-            output.WriteByte((byte)'\n');
-        }
-
-        await output.WriteAsync(bytes.AsMemory(0, length), ct);
-        wroteAny = true;
-        writtenCount++;
+        var s = (value ?? "").ToString()?.Replace("\"", "\"\"") ?? "";
+        return $"\"{s}\"";
     }
 
-    if (output.Length == 0)
-        return Results.NotFound(new { message = "Nenhum arquivo TXT do IN11 foi encontrado.", missing });
+    var sb = new StringBuilder();
+    sb.AppendLine("X_Id_Message;dtEnvio;dtVencimento;StatusEnvio;StatusNome;codigo;email;nome;FilaStatus;FilaErro;FilaTentativas;SendGridReason");
+    foreach (var row in rows)
+    {
+        sb.Append(CsvCell(row.X_Id_Message)).Append(';');
+        sb.Append(CsvCell(row.dtEnvio)).Append(';');
+        sb.Append(CsvCell(row.dtVencimento)).Append(';');
+        sb.Append(CsvCell(row.StatusEnvio)).Append(';');
+        sb.Append(CsvCell(row.StatusNome)).Append(';');
+        sb.Append(CsvCell(row.codigo)).Append(';');
+        sb.Append(CsvCell(row.email)).Append(';');
+        sb.Append(CsvCell(row.nome)).Append(';');
+        sb.Append(CsvCell(row.FilaStatus)).Append(';');
+        sb.Append(CsvCell(row.FilaErro)).Append(';');
+        sb.Append(CsvCell(row.FilaTentativas)).Append(';');
+        sb.AppendLine(CsvCell(row.SendGridReason));
+    }
 
-    var baseName = folderName.Trim();
-    var fileName = $"{baseName}_IN11.TXT";
-    var in11Path = $"/IN11/{folderName}/{fileName}";
-
-    await cn.ExecuteAsync(@"
-UPDATE dbo.Notificacao_Resend_Batch
-   SET Status = 'In11Generated',
-       In11FilePath = @in11Path,
-       UpdatedAt = SYSUTCDATETIME()
- WHERE BatchId = @batchId;",
-        new { batchId = (long)batch.BatchId, in11Path });
-
-    output.Position = 0;
-    ctx.Response.Headers["X-IN11-Selected-Count"] = rows.Count.ToString(CultureInfo.InvariantCulture);
-    ctx.Response.Headers["X-IN11-Written-Count"] = writtenCount.ToString(CultureInfo.InvariantCulture);
-    ctx.Response.Headers["X-IN11-Missing-Count"] = missing.Count.ToString(CultureInfo.InvariantCulture);
-    return Results.File(output.ToArray(), "text/plain; charset=utf-8", fileName);
+    var invalid = Path.GetInvalidFileNameChars();
+    var safeBase = new string(arquivoNome.Trim().Select(ch => invalid.Contains(ch) ? '_' : ch).ToArray());
+    if (safeBase.Length > 100) safeBase = safeBase[..100];
+    var fileName = $"{safeBase}_detalhes_{DateTime.UtcNow:yyyyMMdd}.csv";
+    var bytes = Encoding.UTF8.GetPreamble().Concat(Encoding.UTF8.GetBytes(sb.ToString())).ToArray();
+    return Results.File(bytes, "text/csv; charset=utf-8", fileName);
 }).RequireAuthorization();
 
 // Program.cs
@@ -1392,7 +1912,7 @@ app.MapGet("/api/emails/resumo-envio", async (HttpContext context, IConfiguratio
     return Results.Ok(result);
 });
 
-app.MapGet("/api/relatorios", async (HttpContext context, IConfiguration config) =>
+app.MapGet("/api/relatorios", async (HttpContext context, IConfiguration config, PortalUserEventLogger portalEvents) =>
 {
     var search = context.Request.Query["q"].ToString()?.Trim();
     if (string.IsNullOrEmpty(search))
@@ -1468,10 +1988,11 @@ app.MapGet("/api/relatorios", async (HttpContext context, IConfiguration config)
     }
 
     var result = await conn.QueryAsync(sql, param, commandTimeout: 60);
+    await portalEvents.LogAsync(context, PortalUserEventLogger.RelatorioBusca, detail: PortalUserEventLogger.ClassifySearchDetail(search), ct: context.RequestAborted);
     return Results.Ok(result);
-});
+}).RequireAuthorization();
 
-app.MapGet("/api/emails/busca", async (string q, IConfiguration config, CancellationToken ct) =>
+app.MapGet("/api/emails/busca", async (string q, HttpContext ctx, IConfiguration config, PortalUserEventLogger portalEvents, CancellationToken ct) =>
 {
     if (string.IsNullOrWhiteSpace(q) || q.Trim().Length < 2)
         return Results.BadRequest("Informe ao menos 2 caracteres.");
@@ -1490,6 +2011,7 @@ app.MapGet("/api/emails/busca", async (string q, IConfiguration config, Cancella
             commandType: CommandType.StoredProcedure,
             commandTimeout: 120);
 
+        await portalEvents.LogAsync(ctx, PortalUserEventLogger.RelatorioBusca, detail: PortalUserEventLogger.ClassifySearchDetail(q), ct: ct);
         return Results.Ok(rows);
     }
     catch (SqlException ex)
@@ -1498,7 +2020,7 @@ app.MapGet("/api/emails/busca", async (string q, IConfiguration config, Cancella
         return Results.Problem("Erro ao consultar os dados.", statusCode: 500);
     }
 })
-// .RequireAuthorization() 
+.RequireAuthorization()
 .Produces(StatusCodes.Status200OK)
 .Produces(StatusCodes.Status400BadRequest)
 .Produces(StatusCodes.Status500InternalServerError)
@@ -1511,7 +2033,7 @@ app.MapGet("/api/monitor/empresa-produto", async (
 {
     using var cn = new SqlConnection(cfg.GetConnectionString("DefaultConnection"));
     var claimed = GetEmpresaIdClaim(ctx.User);
-    var isAdmin = ctx.User?.IsInRole("admin") == true;
+    var isAdmin = CanSeeAllOperadoras(ctx.User);
     if (!isAdmin && claimed.HasValue)
     {
         empresaId = claimed.Value; // forÃ§a filtro
@@ -1541,7 +2063,7 @@ app.MapGet("/api/monitor/arquivos", async (
       WHERE a.UltimoVenc BETWEEN @from AND @to
       ORDER BY a.UltimoVenc DESC, a.Arquivo_Id DESC";
     // Opcional: restringir por operadora via EXISTS, semelhante a outros endpoints
-    var isAdmin = ctx.User?.IsInRole("admin") == true;
+    var isAdmin = CanSeeAllOperadoras(ctx.User);
     var empresaId = GetEmpresaIdClaim(ctx.User);
     if (!isAdmin && empresaId.HasValue)
     {
@@ -1626,7 +2148,7 @@ app.MapGet("/api/relatorios/operadora", async (HttpContext ctx, IConfiguration c
 
     var where = @"
         WHERE e.dtEnvio >= @from AND e.dtEnvio < DATEADD(DAY, 1, @to)";
-    var isAdmin = ctx.User?.IsInRole("admin") == true;
+    var isAdmin = CanSeeAllOperadoras(ctx.User);
     var empresaId = GetEmpresaIdClaim(ctx.User);
     if (!isAdmin && empresaId.HasValue)
         where += " AND c.Cliente_Id = @empresaId";
@@ -1680,7 +2202,7 @@ app.MapGet("/api/relatorios/operadora/export", async (HttpContext ctx, IConfigur
     using var conn = new SqlConnection(cfg.GetConnectionString("DefaultConnection"));
     var where = @"
         WHERE e.dtEnvio >= @from AND e.dtEnvio < DATEADD(DAY, 1, @to)";
-    var isAdmin = ctx.User?.IsInRole("admin") == true;
+    var isAdmin = CanSeeAllOperadoras(ctx.User);
     var empresaId = GetEmpresaIdClaim(ctx.User);
     if (!isAdmin && empresaId.HasValue)
         where += " AND c.Cliente_Id = @empresaId";
@@ -1756,7 +2278,7 @@ app.MapGet("/api/relatorios/vencimento", async (HttpContext ctx, IConfiguration 
         ORDER BY Dia DESC
         OFFSET (@page-1)*@pageSize ROWS FETCH NEXT @pageSize ROWS ONLY;";
 
-    var isAdmin = ctx.User?.IsInRole("admin") == true;
+    var isAdmin = CanSeeAllOperadoras(ctx.User);
     var empresaId = GetEmpresaIdClaim(ctx.User);
     if (!isAdmin && empresaId.HasValue)
     {
@@ -1796,7 +2318,7 @@ app.MapGet("/api/relatorios/vencimento/export", async (HttpContext ctx, IConfigu
       /**andEmpresa**/
       GROUP BY CONVERT(date, e.dtVencimento)
       ORDER BY Dia DESC;";
-    var isAdmin = ctx.User?.IsInRole("admin") == true;
+    var isAdmin = CanSeeAllOperadoras(ctx.User);
     var empresaId = GetEmpresaIdClaim(ctx.User);
     if (!isAdmin && empresaId.HasValue) sql = sql.Replace("/**andEmpresa**/", " AND c.Cliente_Id = @empresaId");
     else sql = sql.Replace("/**andEmpresa**/", "");
@@ -1833,7 +2355,7 @@ app.MapGet("/api/relatorios/remessa", async (HttpContext ctx, IConfiguration cfg
     }
 
     // Restringe por operadora se nÃ£o for admin
-    var isAdmin = ctx.User?.IsInRole("admin") == true;
+    var isAdmin = CanSeeAllOperadoras(ctx.User);
     var empresaId = GetEmpresaIdClaim(ctx.User);
     if (!isAdmin && empresaId.HasValue)
         where += " AND EXISTS (SELECT 1 FROM Email_Cliente ec2 JOIN Emails e2 ON e2.Email_Cliente_Id=ec2.Id WHERE e2.Arquivo_id = ea.Arquivo_Id AND ec2.cliente_id = @empresaId)";
@@ -1893,7 +2415,7 @@ app.MapGet("/api/relatorios/remessa/export", async (HttpContext ctx, IConfigurat
             where += " AND ea.Arquivo_Nome LIKE '%' + @q + '%'";
     }
 
-    var isAdmin2 = ctx.User?.IsInRole("admin") == true;
+    var isAdmin2 = CanSeeAllOperadoras(ctx.User);
     var empresaId2 = GetEmpresaIdClaim(ctx.User);
     if (!isAdmin2 && empresaId2.HasValue)
         where += " AND EXISTS (SELECT 1 FROM Email_Cliente ec2 JOIN Emails e2 ON e2.Email_Cliente_Id=ec2.Id WHERE e2.Arquivo_id = ea.Arquivo_Id AND ec2.cliente_id = @empresaId)";
@@ -1965,7 +2487,7 @@ app.MapGet("/api/relatorios/remessa/itens", async (HttpContext ctx, IConfigurati
     WHERE ea.Arquivo_Id = @arquivoId /**andEmpresa**/
     ORDER BY e.dtEnvio DESC, e.X_Id_Message DESC
     OFFSET @offset ROWS FETCH NEXT @pageSize ROWS ONLY;";
-    var isAdmin = ctx.User?.IsInRole("admin") == true;
+    var isAdmin = CanSeeAllOperadoras(ctx.User);
     var empresaId = GetEmpresaIdClaim(ctx.User);
     if (!isAdmin && empresaId.HasValue)
     {
@@ -2083,7 +2605,7 @@ app.MapGet("/api/relatorios/resumo-30", async (HttpContext ctx, IConfiguration c
 {
     var qs = ctx.Request.Query;
     int? empresaIdParam = int.TryParse(qs["empresaId"], out var id) ? id : (int?)null;
-    var isAdmin = ctx.User?.IsInRole("admin") == true;
+    var isAdmin = CanSeeAllOperadoras(ctx.User);
     var empresaIdClaim = GetEmpresaIdClaim(ctx.User);
     var empresaId = (!isAdmin && empresaIdClaim.HasValue) ? empresaIdClaim : empresaIdParam;
 
@@ -2122,7 +2644,7 @@ app.MapGet("/api/relatorios/insucesso-legacy", async (HttpContext ctx, IConfigur
     var pageSize = int.TryParse(qs["pageSize"], out var ps) ? Math.Clamp(ps,1,500) : 50;
     int? empresaIdParam = int.TryParse(qs["empresaId"], out var id) ? id : (int?)null;
 
-    var isAdmin = ctx.User?.IsInRole("admin") == true;
+    var isAdmin = CanSeeAllOperadoras(ctx.User);
     var empresaIdClaim = GetEmpresaIdClaim(ctx.User);
     var empresaId = (!isAdmin && empresaIdClaim.HasValue) ? empresaIdClaim : empresaIdParam;
 
@@ -2181,7 +2703,7 @@ app.MapGet("/api/relatorios/falhas/export-30", async (HttpContext ctx, IConfigur
     if (from >= to) from = to.AddDays(-30);
 
     int? empresaIdParam = int.TryParse(qs["empresaId"], out var id) ? id : (int?)null;
-    var isAdmin = ctx.User?.IsInRole("admin") == true;
+    var isAdmin = CanSeeAllOperadoras(ctx.User);
     var empresaIdClaim = GetEmpresaIdClaim(ctx.User);
     var empresaId = (!isAdmin && empresaIdClaim.HasValue) ? empresaIdClaim : empresaIdParam;
 
@@ -2253,7 +2775,7 @@ app.MapGet("/api/relatorios/insucesso/export", async (HttpContext ctx, IConfigur
     var to   = DateTime.TryParse(qs["to"], out var t) ? t.Date : DateTime.Today;
     int? empresaIdParam = int.TryParse(qs["empresaId"], out var id) ? id : (int?)null;
 
-    var isAdmin = ctx.User?.IsInRole("admin") == true;
+    var isAdmin = CanSeeAllOperadoras(ctx.User);
     var empresaIdClaim = GetEmpresaIdClaim(ctx.User);
     var empresaId = (!isAdmin && empresaIdClaim.HasValue) ? empresaIdClaim : empresaIdParam;
 
@@ -2407,7 +2929,7 @@ app.MapGet("/api/relatorios/insucesso", async (HttpContext ctx, IConfiguration c
     var pageSize = int.TryParse(qs["pageSize"], out var ps) ? Math.Clamp(ps,1,500) : 50;
     int? empresaIdParam = int.TryParse(qs["empresaId"], out var id) ? id : (int?)null;
 
-    var isAdmin = ctx.User?.IsInRole("admin") == true;
+    var isAdmin = CanSeeAllOperadoras(ctx.User);
     var empresaIdClaim = GetEmpresaIdClaim(ctx.User);
     var empresaId = (!isAdmin && empresaIdClaim.HasValue) ? empresaIdClaim : empresaIdParam;
 
@@ -2469,7 +2991,7 @@ app.MapGet("/api/relatorios/insucesso-sp", async (HttpContext ctx, IConfiguratio
     var pageSize = int.TryParse(qs["pageSize"], out var ps) ? Math.Clamp(ps,1,500) : 50;
     int? empresaIdParam = int.TryParse(qs["empresaId"], out var id) ? id : (int?)null;
 
-    var isAdmin = ctx.User?.IsInRole("admin") == true;
+    var isAdmin = CanSeeAllOperadoras(ctx.User);
     var empresaIdClaim = GetEmpresaIdClaim(ctx.User);
     var empresaId = (!isAdmin && empresaIdClaim.HasValue) ? empresaIdClaim : empresaIdParam;
 
@@ -2869,6 +3391,7 @@ app.MapPost("/api/evolution/whatsapp/webhook", async (
     IAzureBlobService blobSvc,
     ICertificateComunicadoNovoService certSvc,
     IWebHostEnvironment env,
+    TelegramaWhatsAppInboundService telegramaInbound,
     CancellationToken ct) =>
 {
     using var reader = new StreamReader(request.Body, Encoding.UTF8);
@@ -2984,6 +3507,26 @@ END",
                 var inboundPhone = NormalizeBrazilPhoneForStorage(from);
                 if (!string.IsNullOrWhiteSpace(inboundPhone))
                 {
+                    try
+                    {
+                        await telegramaInbound.TryHandleAsync(
+                            inboundPhone,
+                            body,
+                            providerMessageId,
+                            raw,
+                            ct);
+                    }
+                    catch (Exception tex)
+                    {
+                        await InsertWhatsAppEventAsync(
+                            conn,
+                            "evolution_telegrama_inbound_flow_error",
+                            providerMessageId,
+                            false,
+                            JsonSerializer.Serialize(new { error = tex.Message, stack = tex.ToString() }),
+                            ct);
+                    }
+
                     await HandleComunicadoEspecialWhatsAppInboundAsync(
                         conn,
                         inboundPhone,
@@ -5485,14 +6028,32 @@ static BoletoLookup BuildBoletoLookupFromRequest(string rawXid, string? vencimen
         null);
 }
 
-static void AddBoletoJsonPathCandidate(List<string> candidates, string? jsonPath)
+static void AddBoletoJsonPathCandidate(List<string> candidates, string? jsonPath, string? xid)
 {
     var normalized = NormalizeBoletoJsonPathFromRequest(jsonPath);
-    if (string.IsNullOrWhiteSpace(normalized))
+    if (!IsTrustedBoletoJsonPath(normalized, xid))
         return;
 
     candidates.RemoveAll(path => string.Equals(path, normalized, StringComparison.OrdinalIgnoreCase));
     candidates.Insert(0, normalized);
+}
+
+static bool IsTrustedBoletoJsonPath(string? path, string? xid)
+{
+    if (string.IsNullOrWhiteSpace(path))
+        return false;
+    if (path.Contains("..", StringComparison.Ordinal) || path.Contains('\\'))
+        return false;
+    var okPrefix = path.StartsWith("FILA/S/", StringComparison.OrdinalIgnoreCase)
+        || path.StartsWith("FILA/N/", StringComparison.OrdinalIgnoreCase);
+    if (!okPrefix)
+        return false;
+    var digits = OnlyDigits(xid);
+    if (string.IsNullOrWhiteSpace(digits))
+        return false;
+    var slash = path.LastIndexOf('/');
+    var file = slash >= 0 ? path[(slash + 1)..] : path;
+    return file.Contains(digits, StringComparison.OrdinalIgnoreCase);
 }
 
 static string NormalizeBoletoJsonPathFromRequest(string? jsonPath)
@@ -5681,48 +6242,40 @@ static async Task<BoletoJsonLoad?> TryFindBoletoBlobBySuffixAsync(IConfiguration
 static async Task<BoletoJsonLoad?> TryDownloadBoletoBlobAsync(IConfiguration cfg, string candidate, ILogger? logger, CancellationToken ct)
 {
     var path = BuildBoletoBlobPath(cfg, candidate);
-    var publicBlob = await TryDownloadBoletoPublicBlobAsync(cfg, path, logger, ct);
-    if (publicBlob is not null)
-        return publicBlob;
-
     var conn = FirstNonEmptyString(
         cfg["BoletoStorage:ConnectionString"],
         Environment.GetEnvironmentVariable("STORAGE_CONNECTION_STRING"),
         cfg["AzureStorage:ConnectionString"]);
 
-    if (string.IsNullOrWhiteSpace(conn))
-        return null;
-
-    if (string.Equals(conn.Trim(), "UseDevelopmentStorage=true", StringComparison.OrdinalIgnoreCase) &&
-        string.IsNullOrWhiteSpace(cfg["BoletoStorage:ConnectionString"]))
+    if (!string.IsNullOrWhiteSpace(conn) &&
+        !(string.Equals(conn.Trim(), "UseDevelopmentStorage=true", StringComparison.OrdinalIgnoreCase) &&
+          string.IsNullOrWhiteSpace(cfg["BoletoStorage:ConnectionString"])))
     {
-        return null;
-    }
-
-    foreach (var container in BuildBoletoBlobContainers(cfg))
-    {
-        try
+        foreach (var container in BuildBoletoBlobContainers(cfg))
         {
-            var containerClient = new Azure.Storage.Blobs.BlobContainerClient(conn, container);
-            var blob = containerClient.GetBlobClient(path);
-            if (!await blob.ExistsAsync(ct))
+            try
             {
-                logger?.LogInformation("Boleto: tentativa Blob '{Container}/{Path}' => nao_encontrado", container, path);
-                continue;
-            }
+                var containerClient = new Azure.Storage.Blobs.BlobContainerClient(conn, container);
+                var blob = containerClient.GetBlobClient(path);
+                if (!await blob.ExistsAsync(ct))
+                {
+                    logger?.LogInformation("Boleto: tentativa Blob '{Container}/{Path}' => nao_encontrado", container, path);
+                    continue;
+                }
 
-            using var ms = new MemoryStream();
-            await blob.DownloadToAsync(ms, ct);
-            logger?.LogInformation("Boleto: tentativa Blob '{Container}/{Path}' => encontrado", container, path);
-            return new BoletoJsonLoad(ms.ToArray(), path);
-        }
-        catch (Exception ex)
-        {
-            logger?.LogWarning(ex, "Boleto: falha ao tentar Blob '{Container}/{Path}'", container, path);
+                using var ms = new MemoryStream();
+                await blob.DownloadToAsync(ms, ct);
+                logger?.LogInformation("Boleto: tentativa Blob '{Container}/{Path}' => encontrado", container, path);
+                return new BoletoJsonLoad(ms.ToArray(), path);
+            }
+            catch (Exception ex)
+            {
+                logger?.LogWarning(ex, "Boleto: falha ao tentar Blob '{Container}/{Path}'", container, path);
+            }
         }
     }
 
-    return null;
+    return await TryDownloadBoletoPublicBlobAsync(cfg, path, logger, ct);
 }
 
 static async Task<BoletoJsonLoad?> TryDownloadBoletoPublicBlobAsync(IConfiguration cfg, string path, ILogger? logger, CancellationToken ct)
@@ -5919,6 +6472,45 @@ static string GetStorageConnectionStringPart(string? connectionString, string ke
     }
 
     return string.Empty;
+}
+
+static bool IsValidResendEmail(string? email)
+{
+    if (string.IsNullOrWhiteSpace(email) || email.Length > 200)
+        return false;
+    return Regex.IsMatch(email.Trim(), @"^[^@\s]+@[^@\s]+\.[^@\s]+$");
+}
+
+static byte[] RewriteSendGridDestinationEmail(byte[] jsonBytes, string email)
+{
+    var normalized = NormalizeLooseJsonBytes(jsonBytes);
+    var node = JsonNode.Parse(Encoding.UTF8.GetString(normalized))
+        ?? throw new InvalidOperationException("json_invalido");
+    if (node is not JsonObject root)
+        throw new InvalidOperationException("json_invalido");
+
+    if (root["personalizations"] is JsonArray personalizations)
+    {
+        foreach (var item in personalizations)
+        {
+            if (item is not JsonObject personalization)
+                continue;
+
+            if (personalization["to"] is JsonArray tos)
+            {
+                foreach (var toNode in tos)
+                {
+                    if (toNode is JsonObject toObj)
+                        toObj["email"] = email;
+                }
+            }
+
+            if (personalization["dynamic_template_data"] is JsonObject data && data.ContainsKey("CAMPO03"))
+                data["CAMPO03"] = email;
+        }
+    }
+
+    return Encoding.UTF8.GetBytes(root.ToJsonString());
 }
 
 static BoletoPdfAttachment? TryExtractPdfAttachmentFromJson(byte[] jsonBytes, out string reason)
@@ -6148,6 +6740,13 @@ static string RemoveLeadingBoletoDate(string digits)
 static string OnlyDigits(string? value)
 {
     return new string((value ?? string.Empty).Where(char.IsDigit).ToArray());
+}
+
+static string TruncPortalDetail(string? value, int max = 80)
+{
+    value ??= "";
+    value = value.Trim();
+    return value.Length <= max ? value : value[..max];
 }
 
 static string FirstNonEmptyString(params string?[] values)
@@ -7112,7 +7711,15 @@ static byte[] TryInsertPdfBytesBeforeLastPage(byte[] basePdf, byte[] insertPdf)
 app.MapComunicadosEspeciaisImportEndpoints();
 app.MapComunicadosEspeciaisTemplateEndpoints();
 app.MapComunicadosEspeciaisLotesEndpoints();
+app.MapTelegramaEndpoints();
+app.MapExpedicaoAcompanhamentoEndpoints();
+app.MapExpedicaoFacCorreiosEndpoints();
+app.MapExpedicaoRetornoNotificacaoEndpoints();
 app.MapHapvidaBoletosEndpoints();
+app.MapHapvidaRemessaAprovacaoEndpoints();
+app.MapNotificacaoRemessaAprovacaoEndpoints();
+app.MapBoletoFuroEndpoints();
+app.MapBoletoLaudoEndpoints();
 app.Run();
 
 sealed class NotificationDatabaseAccessException : Exception
@@ -7143,6 +7750,7 @@ record ComunicadoEspecialWhatsAppSendRequest(string? Telefone, string? Body);
 record BoletoLookup(string XIdMessage, string? Codigo, DateTime? Vencimento, string? ArquivoNome);
 record BoletoJsonLoad(byte[] Bytes, string Path);
 record BoletoPdfAttachment(byte[] Bytes, string FileName);
+record BoletoReenviarRequest(string? Xid, string? Vencimento, string? JsonPath, string? Email);
 
 sealed class BoletoLookupRow
 {

@@ -13,6 +13,7 @@ public static class ComunicadoEspecialContactSequence
     public const byte StepWhatsapp1 = 4;
     public const byte StepWhatsapp2 = 5;
 
+    public const string StatusPendingStamp = "PendingStamp";
     public const string StatusWhatsAppReady = "WhatsAppReady";
     public const string SequenceActive = "Active";
     public const string SequenceCompleted = "Completed";

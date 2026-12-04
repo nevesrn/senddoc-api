@@ -12,6 +12,7 @@ public static class ComunicadosEspeciaisImportEndpoints
         app.MapPost("/api/comunicados-especiais/import", async (
             HttpContext ctx,
             IComunicadosEspeciaisImportService importSvc,
+            PortalUserEventLogger portalEvents,
             CancellationToken ct) =>
         {
             if (!ComunicadosEspeciaisAccess.CanImport(ctx.User))
@@ -44,6 +45,7 @@ public static class ComunicadosEspeciaisImportEndpoints
                 if (result is null)
                     return Results.BadRequest(new { message = "validation_failed", errors });
 
+                await portalEvents.LogAsync(ctx, PortalUserEventLogger.ComunicadoImport, detail: string.IsNullOrWhiteSpace(tipo) ? null : "tipo=" + tipo, ct: ct);
                 return Results.Ok(result);
             }
             catch (AzureBlobAccessException ex)
@@ -85,15 +87,19 @@ public static class ComunicadosEspeciaisImportEndpoints
                 return Results.Forbid();
 
             var templates = await templateSvc.ListAsync(null, ct);
+            bool FlagFor(string tipo) =>
+                templates.FirstOrDefault(t =>
+                    t.IsActive && t.Tipo.Equals(tipo, StringComparison.OrdinalIgnoreCase))?.UsaTimestamp ?? true;
+
             var legacy = new[]
             {
-                new { value = "INADIMPLENCIA", label = "Carta de Inadimplencia" },
-                new { value = "IMOTIVADO", label = "Carta de Rescisao imotivada" },
-                new { value = "COMUNICADO", label = "Comunicados" }
+                new { value = "INADIMPLENCIA", label = "Carta de Inadimplencia", usaTimestamp = FlagFor("INADIMPLENCIA") },
+                new { value = "IMOTIVADO", label = "Carta de Rescisao imotivada", usaTimestamp = FlagFor("IMOTIVADO") },
+                new { value = "COMUNICADO", label = "Comunicados", usaTimestamp = FlagFor("COMUNICADO") }
             };
             var layouts = templates
                 .Where(t => t.IsActive && !ComunicadosEspeciaisTemplateApelido.IsLegacyImportTipo(t.Tipo))
-                .Select(t => new { value = t.Tipo, label = t.Nome, templateId = t.TemplateId })
+                .Select(t => new { value = t.Tipo, label = t.Nome, templateId = t.TemplateId, usaTimestamp = t.UsaTimestamp })
                 .OrderBy(t => t.label, StringComparer.OrdinalIgnoreCase)
                 .ToList();
 
@@ -149,24 +155,50 @@ public static class ComunicadosEspeciaisImportEndpoints
             Guid draftId,
             HttpContext ctx,
             IComunicadosEspeciaisImportService importSvc,
+            IConfiguration config,
+            PortalUserEventLogger portalEvents,
             bool forceDuplicate = false,
+            bool? emailOnly = null,
             CancellationToken ct = default) =>
         {
             if (!ComunicadosEspeciaisAccess.CanImport(ctx.User))
                 return Results.Forbid();
 
+            var resolvedEmailOnly = emailOnly ?? config.GetValue("ComunicadosEspeciaisImport:EmailOnly", true);
             var releasedBy = ctx.User?.Identity?.Name ?? "desconhecido";
             try
             {
-                var (result, errors) = await importSvc.ReleaseDraftAsync(
+                var (result, errors) = await importSvc.EnqueueReleaseAsync(
                     draftId,
                     releasedBy,
                     forceDuplicate,
+                    resolvedEmailOnly,
                     ct);
                 if (result is null)
                     return Results.BadRequest(new { message = "release_failed", errors });
 
-                return Results.Ok(result);
+                await portalEvents.LogAsync(ctx, PortalUserEventLogger.ComunicadoRelease, ct: ct);
+
+                if (string.Equals(result.Status, "Released", StringComparison.OrdinalIgnoreCase) && result.LoteId.HasValue)
+                {
+                    return Results.Ok(new ImportReleaseResult(
+                        result.LoteId.Value,
+                        result.TotalRows,
+                        result.FileName,
+                        $"Arquivo {result.FileName} com {result.TotalRows} registro(s), enviado com sucesso."));
+                }
+
+                return Results.Accepted(
+                    $"/api/comunicados-especiais/import/{draftId}",
+                    new
+                    {
+                        draftId = result.DraftId,
+                        status = result.Status,
+                        totalRows = result.TotalRows,
+                        fileName = result.FileName,
+                        queued = result.Queued,
+                        message = "Processamento iniciado em segundo plano. Acompanhe o status pelo rascunho."
+                    });
             }
             catch (AzureBlobAccessException ex)
             {
@@ -189,6 +221,22 @@ public static class ComunicadosEspeciaisImportEndpoints
                     title: "release_error",
                     statusCode: StatusCodes.Status500InternalServerError);
             }
+        }).RequireAuthorization();
+
+        app.MapGet("/api/comunicados-especiais/import/lote/{loteId:long}/stamp-progress", async (
+            long loteId,
+            HttpContext ctx,
+            IComunicadosEspeciaisImportService importSvc,
+            CancellationToken ct) =>
+        {
+            if (!ComunicadosEspeciaisAccess.CanImport(ctx.User))
+                return Results.Forbid();
+
+            var progress = await importSvc.GetStampProgressAsync(loteId, ct);
+            if (progress is null)
+                return Results.NotFound(new { message = "lote_not_found_or_empty" });
+
+            return Results.Ok(progress);
         }).RequireAuthorization();
     }
 }

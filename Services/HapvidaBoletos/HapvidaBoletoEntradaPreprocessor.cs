@@ -414,4 +414,7 @@ public sealed class HapvidaBoletoEntradaPreprocessor : IHapvidaBoletoEntradaPrep
 
     private static string VbMid(string value, int start1Based, int length)
         => HapvidaBoletoFormatHelpers.SafeSub(value, start1Based - 1, length);
+
+    private static string VbMid(string value, int start1Based)
+        => HapvidaBoletoFormatHelpers.SafeSub(value, start1Based - 1, Math.Max(0, value.Length - (start1Based - 1)));
 }

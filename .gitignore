@@ -1,4 +1,4 @@
-﻿# Build output
+# Build output
 bin/
 bin-build*/
 obj/
@@ -28,6 +28,7 @@ appsettings.*.json
 *.key
 
 # Runtime/log/temp
+App_Data/
 logs/
 *.log
 *.tmp

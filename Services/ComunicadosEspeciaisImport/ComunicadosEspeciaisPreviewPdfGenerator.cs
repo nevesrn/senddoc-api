@@ -54,6 +54,25 @@ internal static class ComunicadosEspeciaisPreviewPdfGenerator
                      })
                 genType ??= Type.GetType(name, throwOnError: false);
 
+            if (genType is null)
+            {
+                var asmPath = Path.Combine(AppContext.BaseDirectory, "HtmlRendererCore.PdfSharpCore.dll");
+                if (File.Exists(asmPath))
+                {
+                    try
+                    {
+                        Assembly.LoadFrom(asmPath);
+                        genType = Type.GetType(
+                            "HtmlRendererCore.PdfSharpCore.PdfGenerator, HtmlRendererCore.PdfSharpCore",
+                            throwOnError: false);
+                    }
+                    catch (Exception ex)
+                    {
+                        Console.Error.WriteLine($"[ComunicadosPreviewPdf] Falha ao carregar HtmlRendererCore: {ex.Message}");
+                    }
+                }
+            }
+
             foreach (var name in new[]
                      {
                          "HtmlRendererCore.PdfSharpCore.PdfGenerateConfig, HtmlRendererCore.PdfSharpCore",
