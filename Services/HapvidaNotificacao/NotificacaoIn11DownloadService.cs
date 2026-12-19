@@ -82,7 +82,7 @@ ORDER BY b.BatchId DESC;",
 
         var rows = (await cn.QueryAsync<string>(EligibleXIdsSql, new { batchId = batch.BatchId, arquivoId }, commandTimeout: 120)).ToList();
         if (rows.Count == 0)
-            throw new InvalidOperationException("Nao ha notificacoes processadas ou em insucesso para gerar IN11.");
+            throw new InvalidOperationException("Nao ha notificacoes em insucesso para gerar IN11.");
 
         var (content, writtenXIds, missingCount) = await BuildAggregateAsync(folderName, rows, ct);
 
@@ -195,30 +195,15 @@ UPDATE dbo.Notificacao_Resend_Batch
     }
 
     private const string EligibleXIdsSql = """
-SELECT DISTINCT src.X_Id_Message
-FROM (
-    SELECT e.X_Id_Message
-    FROM dbo.Emails e WITH (NOLOCK)
-    WHERE e.Arquivo_id = @arquivoId
-      AND (
-            NULLIF(LTRIM(RTRIM(e.Produto)), '') = 'Notificacao'
-         OR LEFT(LTRIM(RTRIM(e.X_Id_Message)), 1) = 'N'
-      )
-      AND (e.StatusEnvio = 11 OR e.StatusEnvio BETWEEN 21 AND 29)
-
-    UNION
-
-    SELECT i.X_Id_Message
-    FROM dbo.Notificacao_Resend_Item i WITH (NOLOCK)
-    LEFT JOIN dbo.Emails e WITH (NOLOCK) ON e.X_Id_Message = i.X_Id_Message AND e.dtVencimento = i.dtVencimento
-    WHERE i.BatchId = @batchId
-      AND (
-            (i.Status = 'Queued' AND (COALESCE(i.FinalStatus, e.StatusEnvio, i.StatusCurrent) = 11 OR COALESCE(i.FinalStatus, e.StatusEnvio, i.StatusCurrent) BETWEEN 21 AND 29))
-         OR (i.Status = 'Skipped' AND (i.StatusOriginal = 11 OR i.StatusOriginal BETWEEN 21 AND 29))
-         OR (i.Status NOT IN ('Queued', 'Skipped') AND (COALESCE(i.FinalStatus, e.StatusEnvio, i.StatusCurrent, i.StatusOriginal) = 11 OR COALESCE(i.FinalStatus, e.StatusEnvio, i.StatusCurrent, i.StatusOriginal) BETWEEN 21 AND 29))
-      )
-) src
-ORDER BY src.X_Id_Message;
+SELECT e.X_Id_Message
+FROM dbo.Emails e WITH (NOLOCK)
+WHERE e.Arquivo_id = @arquivoId
+  AND (
+        NULLIF(LTRIM(RTRIM(e.Produto)), '') = 'Notificacao'
+     OR LEFT(LTRIM(RTRIM(e.X_Id_Message)), 1) = 'N'
+  )
+  AND e.StatusEnvio BETWEEN 21 AND 29
+ORDER BY e.X_Id_Message;
 """;
 
     private sealed class BatchRow

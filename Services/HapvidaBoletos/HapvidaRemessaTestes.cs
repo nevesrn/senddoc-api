@@ -15,6 +15,12 @@ internal static class HapvidaRemessaTestes
         string? tipoLote = null)
     {
         var keys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (string.Equals(tipoLote, "PJ", StringComparison.OrdinalIgnoreCase))
+        {
+            AddGrupoSemCanal(keys, arquivos, cop: false, especie: 53);
+            AddGrupoSemCanal(keys, arquivos, cop: true, especie: 54);
+            return keys;
+        }
         if (EhBe(tipoLote))
         {
             if (arquivos.Any(a => !a.EhCop)) keys.Add("I-53");
@@ -39,6 +45,19 @@ internal static class HapvidaRemessaTestes
             return false;
         if (expected.Count == 0) return true;
         return expected.Contains($"{tpEnvio}-{tpEspecie}");
+    }
+
+    private static void AddGrupoSemCanal(
+        HashSet<string> keys,
+        IReadOnlyCollection<HapvidaRemessaArquivoRow> arquivos,
+        bool cop,
+        int especie)
+    {
+        var grupo = arquivos.Where(a => a.EhCop == cop).ToList();
+        if (grupo.Count == 0) return;
+        keys.Add($"I-{especie}");
+        if (grupo.Any(a => a.TemEmailLinha11 != false))
+            keys.Add($"E-{especie}");
     }
 
     private static void AddGrupo(

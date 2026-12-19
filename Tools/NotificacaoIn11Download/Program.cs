@@ -245,53 +245,23 @@ Console.WriteLine($"Arquivo_Id={arquivoId} BatchId={batch.BatchId} folder={folde
 
 var rows = (await cn.QueryAsync<string>(@"
 
-SELECT DISTINCT src.X_Id_Message
+SELECT e.X_Id_Message
 
-FROM (
+FROM dbo.Emails e WITH (NOLOCK)
 
-    SELECT e.X_Id_Message
+WHERE e.Arquivo_id = @arquivoId
 
-    FROM dbo.Emails e WITH (NOLOCK)
+  AND (
 
-    WHERE e.Arquivo_id = @arquivoId
+        NULLIF(LTRIM(RTRIM(e.Produto)), '') = 'Notificacao'
 
-      AND (
+     OR LEFT(LTRIM(RTRIM(e.X_Id_Message)), 1) = 'N'
 
-            NULLIF(LTRIM(RTRIM(e.Produto)), '') = 'Notificacao'
+  )
 
-         OR LEFT(LTRIM(RTRIM(e.X_Id_Message)), 1) = 'N'
+  AND e.StatusEnvio BETWEEN 21 AND 29
 
-      )
-
-      AND (e.StatusEnvio = 11 OR e.StatusEnvio BETWEEN 21 AND 29)
-
-
-
-    UNION
-
-
-
-    SELECT i.X_Id_Message
-
-    FROM dbo.Notificacao_Resend_Item i WITH (NOLOCK)
-
-    LEFT JOIN dbo.Emails e WITH (NOLOCK) ON e.X_Id_Message = i.X_Id_Message AND e.dtVencimento = i.dtVencimento
-
-    WHERE i.BatchId = @batchId
-
-      AND (
-
-            (i.Status = 'Queued' AND (COALESCE(i.FinalStatus, e.StatusEnvio, i.StatusCurrent) = 11 OR COALESCE(i.FinalStatus, e.StatusEnvio, i.StatusCurrent) BETWEEN 21 AND 29))
-
-         OR (i.Status = 'Skipped' AND (i.StatusOriginal = 11 OR i.StatusOriginal BETWEEN 21 AND 29))
-
-         OR (i.Status NOT IN ('Queued', 'Skipped') AND (COALESCE(i.FinalStatus, e.StatusEnvio, i.StatusCurrent, i.StatusOriginal) = 11 OR COALESCE(i.FinalStatus, e.StatusEnvio, i.StatusCurrent, i.StatusOriginal) BETWEEN 21 AND 29))
-
-      )
-
-) src
-
-ORDER BY src.X_Id_Message;",
+ORDER BY e.X_Id_Message;",
 
     new { batchId = batch.BatchId, arquivoId },
 
@@ -303,7 +273,7 @@ if (rows.Count == 0)
 
 {
 
-    Console.Error.WriteLine("Nenhuma notificacao em insucesso/processada para IN11.");
+    Console.Error.WriteLine("Nenhuma notificacao em insucesso para IN11.");
 
     return 6;
 

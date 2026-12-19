@@ -345,16 +345,28 @@ public sealed class HapvidaBoletoMontaBuilder : IHapvidaBoletoMontaBuilder
 
         public void ProcessLine5(string linha)
         {
-            // Mid(linha, 2, 12): valor "375.41" antes da data "10/12/2025" — remove '.' para ValorMoeda ("37541" -> 375,41)
-            var rawVal = HapvidaBoletoFormatHelpers.SafeSub(linha, 1, 12)
+            // Layout antigo: valor pos. 2-13, venc 14-23. Novo (a partir de 03/12/2026): valor 2-15, venc 16-25.
+            // Detecta por linha (dd/MM/yyyy) para nao quebrar arquivos antigos. Saida FAC inalterada.
+            var layoutNovo = Linha5EhData(HapvidaBoletoFormatHelpers.SafeSub(linha, 15, 10))
+                && !Linha5EhData(HapvidaBoletoFormatHelpers.SafeSub(linha, 13, 10));
+            var rawVal = HapvidaBoletoFormatHelpers.SafeSub(linha, 1, layoutNovo ? 14 : 12)
                 .Replace(",", "", StringComparison.Ordinal)
                 .Replace(".", "", StringComparison.Ordinal)
                 .Trim();
             var val = HapvidaBoletoFormatHelpers.ValorMoeda(rawVal);
+            var venc = HapvidaBoletoFormatHelpers.SafeSub(linha, layoutNovo ? 15 : 13, 10);
             var prefix = Pri5 ? "61 " : " 1 ";
-            Concatena = prefix + "5" + HapvidaBoletoFormatHelpers.AlinE(HapvidaBoletoFormatHelpers.SafeSub(linha, 13, 10), 12) +
+            Concatena = prefix + "5" + HapvidaBoletoFormatHelpers.AlinE(venc, 12) +
                         HapvidaBoletoFormatHelpers.AlinD(val, 15);
             Pri5 = false;
+        }
+
+        private static bool Linha5EhData(string s)
+        {
+            if (string.IsNullOrEmpty(s) || s.Length != 10) return false;
+            return char.IsDigit(s[0]) && char.IsDigit(s[1]) && s[2] == '/' &&
+                   char.IsDigit(s[3]) && char.IsDigit(s[4]) && s[5] == '/' &&
+                   char.IsDigit(s[6]) && char.IsDigit(s[7]) && char.IsDigit(s[8]) && char.IsDigit(s[9]);
         }
 
         public void ProcessLine6(string linha)

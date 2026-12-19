@@ -62,6 +62,56 @@ public static class HapvidaRemessaAprovacaoEndpoints
             }
         }).RequireAuthorization();
 
+        app.MapGet("/api/hapvida-boletos/resumo", async (
+            HttpContext ctx,
+            IHapvidaRemessaAprovacaoService svc,
+            CancellationToken ct) =>
+        {
+            if (!HapvidaBoletosAccess.CanGeneratePdf(ctx.User))
+                return Results.Forbid();
+
+            var hoje = DateTime.Today;
+            var inicioMes = new DateTime(hoje.Year, hoje.Month, 1);
+            var fimMes = inicioMes.AddMonths(1).AddDays(-1);
+            var desde = ParseQueryDate(ctx.Request.Query["desde"].ToString()) ?? inicioMes;
+            var ate = ParseQueryDate(ctx.Request.Query["ate"].ToString()) ?? fimMes;
+            var produto = ctx.Request.Query["produto"].ToString();
+            try
+            {
+                var data = await svc.ResumoIndividualAsync(desde, ate, produto, ct);
+                return Results.Ok(data);
+            }
+            catch (Exception ex)
+            {
+                return Results.Json(new { message = ex.Message }, statusCode: StatusCodes.Status500InternalServerError);
+            }
+        }).RequireAuthorization();
+
+        app.MapGet("/api/hapvida-boletos/reenvios", async (
+            HttpContext ctx,
+            IHapvidaRemessaAprovacaoService svc,
+            CancellationToken ct) =>
+        {
+            if (!HapvidaBoletosAccess.CanGeneratePdf(ctx.User))
+                return Results.Forbid();
+
+            var hoje = DateTime.Today;
+            var inicioMes = new DateTime(hoje.Year, hoje.Month, 1);
+            var fimMes = inicioMes.AddMonths(1).AddDays(-1);
+            var desde = ParseQueryDate(ctx.Request.Query["desde"].ToString()) ?? inicioMes;
+            var ate = ParseQueryDate(ctx.Request.Query["ate"].ToString()) ?? fimMes;
+            var tipo = ctx.Request.Query["tipo"].ToString();
+            try
+            {
+                var data = await svc.ResumoReenviosAsync(desde, ate, tipo, ct);
+                return Results.Ok(data);
+            }
+            catch (Exception ex)
+            {
+                return Results.Json(new { message = ex.Message }, statusCode: StatusCodes.Status500InternalServerError);
+            }
+        }).RequireAuthorization();
+
         app.MapGet("/api/hapvida-boletos/remessas/{nuRemessa}", async (
             HttpContext ctx,
             string nuRemessa,

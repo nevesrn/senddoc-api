@@ -6,6 +6,8 @@ namespace SendDoc.Api.Services.HapvidaBoletos;
 public interface IHapvidaRemessaAprovacaoService
 {
     Task<object> ListarAsync(string? q, string? tipo, string? status, DateTime? vencimentoDe, DateTime? vencimentoAte, DateTime? downloadDe, DateTime? downloadAte, int page, int pageSize, CancellationToken ct);
+    Task<object> ResumoIndividualAsync(DateTime desde, DateTime ate, string produto, CancellationToken ct);
+    Task<object> ResumoReenviosAsync(DateTime desde, DateTime ate, string tipo, CancellationToken ct);
     Task<object?> ObterAsync(string nuRemessa, CancellationToken ct);
     Task<object> EnviarPdfAsync(string nuRemessa, string tpEnvio, int tpEspecie, string operador, IFormFile file, CancellationToken ct);
     Task<object> EnviarPdfsBulkAsync(string operador, IReadOnlyList<IFormFile> files, CancellationToken ct);
@@ -623,6 +625,179 @@ WHEN NOT MATCHED THEN
         return st is "Aprovado" or "Finalizado" or "Automatico";
     }
 
+    public async Task<object> ResumoIndividualAsync(DateTime desde, DateTime ate, string produto, CancellationToken ct)
+    {
+        var tipo = string.Equals(produto, "PJ", StringComparison.OrdinalIgnoreCase) ? "PJ" : "PF";
+        var inicio = desde.Date;
+        var fim = ate.Date < inicio ? inicio : ate.Date;
+        var limite = fim.AddDays(1);
+        await using var cn = Open();
+        const string baseSql = @"
+WITH pf AS (
+    SELECT
+        DAY(a.DtVencimento) AS Dia,
+        CONVERT(char(7), a.DtVencimento, 126) AS Mes,
+        CASE UPPER(LEFT(a.NomeArquivo, 1))
+            WHEN 'H' THEN 'HAPVIDA'
+            WHEN 'M' THEN 'HAPVIDA'
+            WHEN 'I' THEN 'NDI-SP'
+            WHEN 'C' THEN 'CCG'
+            WHEN 'P' THEN 'CLINIPAM'
+            WHEN 'N' THEN 'NDI-MG'
+            ELSE UPPER(LEFT(a.NomeArquivo, 1))
+        END AS Operadora,
+        ISNULL(a.QtdRegistros, 0) AS Qtd,
+        ISNULL(a.QtdEnvioS, 0) AS TipoS,
+        ISNULL(a.QtdEnvioN, 0) AS TipoN,
+        ISNULL(a.QtdRegistros, 0) - ISNULL(a.QtdEnvioS, 0) - ISNULL(a.QtdEnvioN, 0) AS SemLetra
+    FROM dbo.Hapvida_Remessa_Arquivo a
+    INNER JOIN dbo.Hapvida_Remessa_Aprovacao r ON r.Id = a.RemessaId
+    WHERE r.TipoLote = @tipo
+      AND (
+            (@tipo = 'PF' AND a.NomeArquivo LIKE '%.FI.BI.%')
+         OR (@tipo = 'PJ' AND (a.NomeArquivo LIKE '%.FE.%' OR a.NomeArquivo LIKE '%.FECOP.%'))
+      )
+      AND a.DtVencimento >= @inicio
+      AND a.DtVencimento < @limite
+)";
+
+        var args = new { inicio, limite, tipo };
+        var porMes = (await cn.QueryAsync<HapvidaBoletoResumoMes>(new CommandDefinition(baseSql + @"
+SELECT Mes,
+       COUNT(*) AS Arquivos,
+       SUM(SemLetra) AS SemLetra,
+       SUM(Qtd) AS QuantidadeTotal,
+       SUM(TipoS) AS TipoS,
+       SUM(TipoN) AS TipoN
+  FROM pf
+ GROUP BY Mes
+ ORDER BY Mes", args, cancellationToken: ct))).ToList();
+
+        var porOperadora = (await cn.QueryAsync<HapvidaBoletoResumoOperadora>(new CommandDefinition(baseSql + @"
+SELECT Mes, Operadora,
+       COUNT(*) AS Arquivos,
+       SUM(SemLetra) AS SemLetra,
+       SUM(Qtd) AS QuantidadeTotal,
+       SUM(TipoS) AS TipoS,
+       SUM(TipoN) AS TipoN
+  FROM pf
+ GROUP BY Mes, Operadora
+ ORDER BY Mes,
+          CASE Operadora
+              WHEN 'HAPVIDA' THEN 1
+              WHEN 'NDI-SP' THEN 2
+              WHEN 'CLINIPAM' THEN 3
+              WHEN 'NDI-MG' THEN 4
+              WHEN 'CCG' THEN 5
+              ELSE 9
+          END,
+          Operadora", args, cancellationToken: ct))).ToList();
+
+        var porDia = (await cn.QueryAsync<HapvidaBoletoResumoDia>(new CommandDefinition(baseSql + @"
+SELECT Dia, Mes,
+       COUNT(*) AS Arquivos,
+       SUM(Qtd) AS QuantidadeTotal
+  FROM pf
+ GROUP BY Dia, Mes
+ ORDER BY Dia, Mes", args, cancellationToken: ct))).ToList();
+
+        return new
+        {
+            desde = inicio.ToString("yyyy-MM-dd"),
+            ate = fim.ToString("yyyy-MM-dd"),
+            produto = tipo,
+            porMes,
+            porOperadora,
+            porDia
+        };
+    }
+
+    public async Task<object> ResumoReenviosAsync(DateTime desde, DateTime ate, string tipo, CancellationToken ct)
+    {
+        var inicio = desde.Date;
+        var fim = ate.Date < inicio ? inicio : ate.Date;
+        var tipoNorm = (tipo ?? "PF").Trim().ToUpperInvariant();
+        if (tipoNorm is not ("PF" or "PJ" or "TODOS")) tipoNorm = "PF";
+        var iniKey = inicio.ToString("yyyyMMdd");
+        var fimKey = fim.ToString("yyyyMMdd");
+        var prevIni = inicio.AddMonths(-1).ToString("yyyyMMdd");
+        var prevFim = fim.AddMonths(-1).ToString("yyyyMMdd");
+
+        await using var cn = Open();
+        var atual = await LerReenviosAsync(cn, iniKey, fimKey, tipoNorm, ct);
+        var anterior = await LerReenviosAsync(cn, prevIni, prevFim, tipoNorm, ct);
+        var lookup = anterior.ToDictionary(r => (r.DateKey, r.TipoPessoa));
+        var linhas = atual.Select(row =>
+        {
+            int? difEnvio = null;
+            int? difReenvio = null;
+            if (DateTime.TryParseExact(row.DateKey, "yyyyMMdd", System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.None, out var dt))
+            {
+                var prev = dt.AddMonths(-1);
+                if (prev.Day == dt.Day && lookup.TryGetValue((prev.ToString("yyyyMMdd"), row.TipoPessoa), out var old))
+                {
+                    difEnvio = row.Sent - old.Sent;
+                    difReenvio = row.TotalReenvio - old.TotalReenvio;
+                }
+            }
+            return new
+            {
+                dateKey = row.DateKey,
+                tipo = row.TipoPessoa,
+                sent = row.Sent,
+                sentN = row.SentN,
+                sentS = row.SentS,
+                primeiroReenvio = row.PrimeiroReenvio,
+                segundoReenvio = row.SegundoReenvio,
+                total = row.TotalReenvio,
+                atualizadoEm = row.AtualizadoEm,
+                difEnvio,
+                difReenvio
+            };
+        }).ToList();
+
+        return new
+        {
+            desde = inicio.ToString("yyyy-MM-dd"),
+            ate = fim.ToString("yyyy-MM-dd"),
+            tipo = tipoNorm,
+            linhas
+        };
+    }
+
+    private static async Task<List<HapvidaReenvioResumoRow>> LerReenviosAsync(
+        SqlConnection cn, string ini, string fim, string tipo, CancellationToken ct)
+    {
+        const string sql = @"
+IF OBJECT_ID('dbo.Email_Reenvio_ResumoDiario', 'U') IS NULL
+    SELECT TOP 0
+        CAST('' AS varchar(8)) AS DateKey,
+        CAST('' AS varchar(10)) AS TipoPessoa,
+        CAST(0 AS int) AS Sent,
+        CAST(0 AS int) AS SentN,
+        CAST(0 AS int) AS SentS,
+        CAST(0 AS int) AS PrimeiroReenvio,
+        CAST(0 AS int) AS SegundoReenvio,
+        CAST(0 AS int) AS TotalReenvio,
+        CAST(NULL AS datetime2) AS AtualizadoEm;
+ELSE
+    SELECT DateKey,
+           TipoPessoa,
+           Sent,
+           Sent_N AS SentN,
+           Sent_S AS SentS,
+           PrimeiroReenvio,
+           SegundoReenvio,
+           TotalReenvio,
+           AtualizadoEm
+      FROM dbo.Email_Reenvio_ResumoDiario WITH (NOLOCK)
+     WHERE DateKey BETWEEN @ini AND @fim
+       AND (@tipo = 'TODOS' OR TipoPessoa = @tipo)
+     ORDER BY DateKey, TipoPessoa;";
+        var rows = await cn.QueryAsync<HapvidaReenvioResumoRow>(new CommandDefinition(sql, new { ini, fim, tipo }, cancellationToken: ct));
+        return rows.ToList();
+    }
+
     private SqlConnection Open()
     {
         var cs = _cfg.GetConnectionString("DefaultConnection")
@@ -674,6 +849,48 @@ WHEN NOT MATCHED THEN
         }
         return detail;
     }
+}
+
+internal sealed class HapvidaReenvioResumoRow
+{
+    public string DateKey { get; set; } = "";
+    public string TipoPessoa { get; set; } = "";
+    public int Sent { get; set; }
+    public int SentN { get; set; }
+    public int SentS { get; set; }
+    public int PrimeiroReenvio { get; set; }
+    public int SegundoReenvio { get; set; }
+    public int TotalReenvio { get; set; }
+    public DateTime? AtualizadoEm { get; set; }
+}
+
+internal sealed class HapvidaBoletoResumoDia
+{
+    public int Dia { get; set; }
+    public string Mes { get; set; } = "";
+    public int Arquivos { get; set; }
+    public int QuantidadeTotal { get; set; }
+}
+
+internal sealed class HapvidaBoletoResumoMes
+{
+    public string Mes { get; set; } = "";
+    public int Arquivos { get; set; }
+    public int SemLetra { get; set; }
+    public int QuantidadeTotal { get; set; }
+    public int TipoS { get; set; }
+    public int TipoN { get; set; }
+}
+
+internal sealed class HapvidaBoletoResumoOperadora
+{
+    public string Mes { get; set; } = "";
+    public string Operadora { get; set; } = "";
+    public int Arquivos { get; set; }
+    public int SemLetra { get; set; }
+    public int QuantidadeTotal { get; set; }
+    public int TipoS { get; set; }
+    public int TipoN { get; set; }
 }
 
 internal sealed class HapvidaRemessaListRow

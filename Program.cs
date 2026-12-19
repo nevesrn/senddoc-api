@@ -178,6 +178,7 @@ builder.Services.AddSingleton<HapvidaBoletoGhostscriptConverter>();
 builder.Services.AddSingleton<IHapvidaBoletoMontaBuilder, HapvidaBoletoMontaBuilder>();
 builder.Services.AddScoped<IHapvidaBoletosPdfService, HapvidaBoletosPdfService>();
 builder.Services.AddSingleton<BoletoFuroQuery>();
+builder.Services.AddSingleton<BoletoEmailArquivoQuery>();
 builder.Services.AddSingleton<BoletoFuroWorkerStatus>();
 builder.Services.Configure<HapvidaGraficaOptions>(builder.Configuration.GetSection(HapvidaGraficaOptions.SectionName));
 builder.Services.AddHttpClient<IHapvidaGraficaClient, HapvidaGraficaClient>();
@@ -7719,6 +7720,7 @@ app.MapHapvidaBoletosEndpoints();
 app.MapHapvidaRemessaAprovacaoEndpoints();
 app.MapNotificacaoRemessaAprovacaoEndpoints();
 app.MapBoletoFuroEndpoints();
+app.MapBoletoEmailArquivoEndpoints();
 app.MapBoletoLaudoEndpoints();
 app.Run();
 

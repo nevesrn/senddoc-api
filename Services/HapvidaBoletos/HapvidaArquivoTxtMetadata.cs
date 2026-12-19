@@ -98,6 +98,31 @@ public static class HapvidaArquivoTxtMetadata
         return new Result(venc, qtd, canal.TemEmail, canal.TemS, canal.TemN, canal.QtdS, canal.QtdN);
     }
 
+    /// <summary>
+    /// PJ coletivo: linha 11 separada por ponto e virgula. Campo 4 e o tipo.
+    /// N = so e-mail. S = e-mail e impresso.
+    /// </summary>
+    private static (bool? TemS, bool? TemN, int QtdS, int QtdN) ScanLinha11Pj(string caminho)
+    {
+        var any = false;
+        var qtdS = 0;
+        var qtdN = 0;
+        foreach (var linha in File.ReadLines(caminho))
+        {
+            if (string.IsNullOrWhiteSpace(linha) || !linha.StartsWith("11;", StringComparison.Ordinal))
+                continue;
+            any = true;
+            var parts = linha.Split(';');
+            if (parts.Length < 4) continue;
+            var sn = parts[3].Trim().ToUpperInvariant();
+            if (sn == "S") qtdS++;
+            else if (sn == "N") qtdN++;
+        }
+
+        if (!any) return (null, null, 0, 0);
+        return (qtdS > 0, qtdN > 0, qtdS, qtdN);
+    }
+
     private static Result ReadPj(string caminho)
     {
         DateTime? venc = null;
@@ -112,7 +137,8 @@ public static class HapvidaArquivoTxtMetadata
             venc = ParseVencimentoLinhaPj(linha);
         }
 
-        return new Result(venc, qtd, null);
+        var canal = ScanLinha11Pj(caminho);
+        return new Result(venc, qtd, null, canal.TemS, canal.TemN, canal.QtdS, canal.QtdN);
     }
 
     /// <summary>Layout 02; campo 10 (0-based) = vencimento do titulo; campo 13 = competencia/ref.</summary>

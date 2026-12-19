@@ -146,6 +146,10 @@ sealed class ResendWorker(
     {
         await using var conn = await OpenSqlWithRetryAsync(ct);
 
+        var syncedSent = await SyncSentFilaToProcessedStatusAsync(conn, ct);
+        if (syncedSent > 0)
+            log.LogInformation("{Count} e-mail(s) notificacao: fila Sent -> StatusEnvio 11 (gap webhook).", syncedSent);
+
         var recovered = await RecoverLegacyBounceSkippedItemsAsync(conn, ct);
         if (recovered > 0)
             log.LogInformation("{Count} item(ns) BounceSuppressed reabertos para reclassificacao.", recovered);
@@ -337,7 +341,15 @@ WHERE BatchId = @BatchId
             new { batch.BatchId },
             cancellationToken: ct));
 
-        if (pending == 0)
+        var queued = await conn.ExecuteScalarAsync<int>(new CommandDefinition(@"
+SELECT COUNT(1)
+FROM dbo.Notificacao_Resend_Item WITH (NOLOCK)
+WHERE BatchId = @BatchId
+  AND Status = 'Queued';",
+            new { batch.BatchId },
+            cancellationToken: ct));
+
+        if (pending == 0 && queued == 0)
         {
             await conn.ExecuteAsync(new CommandDefinition(@"
 UPDATE dbo.Notificacao_Resend_Batch
@@ -382,7 +394,13 @@ WHERE e.X_Id_Message = @XIdMessage
             return;
         }
 
-        var sg = await sendGrid.CheckAsync(normalizedEmail, _opt.RemoveSendGridBlocks, _opt.RemoveTemporaryBounces, ct);
+        var sg = await sendGrid.CheckAsync(
+            normalizedEmail,
+            _opt.RemoveSendGridBlocks,
+            _opt.RemoveTemporaryBounces,
+            _opt.RemoveSpamReports,
+            _opt.RemoveHardBounces,
+            ct);
         if (!sg.CanResend)
         {
             await MarkItemAsync(conn, item.ItemId, "Skipped", sg.Action, sg.Reason, null, null, ct);
@@ -652,6 +670,29 @@ UPDATE dbo.Notificacao_Resend_Item
             cancellationToken: ct));
     }
 
+    /// <summary>
+    /// Primeiro envio: Email_Comunicado ja Sent mas webhook nao promoveu StatusEnvio (0).
+    /// Mantem portal/snapshot alinhados ate o SendGridWebhookProcessor processar o evento.
+    /// </summary>
+    private Task<int> SyncSentFilaToProcessedStatusAsync(SqlConnection conn, CancellationToken ct)
+    {
+        return conn.ExecuteAsync(new CommandDefinition(@"
+UPDATE e
+   SET e.StatusEnvio = 11
+FROM dbo.Emails e
+JOIN dbo.Email_Comunicado ec ON ec.X_Id_Message = e.X_Id_Message
+WHERE e.StatusEnvio = 0
+  AND ec.Status = 'Sent'
+  AND e.dtEnvio >= @StartDate
+  AND (
+        NULLIF(LTRIM(RTRIM(e.Produto)), N'') = N'Notificacao'
+     OR LEFT(LTRIM(RTRIM(e.X_Id_Message)), 1) = N'N'
+  );",
+            new { _opt.StartDate },
+            commandTimeout: 120,
+            cancellationToken: ct));
+    }
+
     private static Task<int> CloseAlreadyDeliveredResendItemsAsync(SqlConnection conn, CancellationToken ct)
     {
         return conn.ExecuteAsync(new CommandDefinition(@"
@@ -757,7 +798,13 @@ WHERE b.Status = 'ResendCompleted'
 
 sealed class SendGridSuppressionClient(HttpClient http, ILogger<SendGridSuppressionClient> log)
 {
-    public async Task<SendGridDecision> CheckAsync(string email, bool removeBlocks, bool removeTemporaryBounces, CancellationToken ct)
+    public async Task<SendGridDecision> CheckAsync(
+        string email,
+        bool removeBlocks,
+        bool removeTemporaryBounces,
+        bool removeSpamReports,
+        bool removeHardBounces,
+        CancellationToken ct)
     {
         if (http.DefaultRequestHeaders.Authorization is null)
             return new SendGridDecision(false, "SendGridNotConfigured", "SendGrid:ApiKey nao configurado.");
@@ -777,11 +824,30 @@ sealed class SendGridSuppressionClient(HttpClient http, ILogger<SendGridSuppress
                     : new SendGridDecision(false, "TemporaryBounceRemoveFailed", reason);
             }
 
+            if (removeHardBounces)
+            {
+                var removedHard = await DeleteAsync($"suppression/bounces/{Uri.EscapeDataString(email)}", ct);
+                return removedHard
+                    ? new SendGridDecision(true, "HardBounceRemoved", reason)
+                    : new SendGridDecision(false, "HardBounceRemoveFailed", reason);
+            }
+
             return new SendGridDecision(false, "HardBounceSuppressed", reason);
         }
 
         if (await ExistsAsync($"suppression/spam_reports/{Uri.EscapeDataString(email)}", ct))
+        {
+            if (removeSpamReports)
+            {
+                var removedSpam = await DeleteAsync($"suppression/spam_reports/{Uri.EscapeDataString(email)}", ct);
+                if (removedSpam)
+                    return new SendGridDecision(true, "SpamReportRemoved", "Spam report removido no SendGrid antes do reenvio.");
+
+                return new SendGridDecision(false, "SpamReportRemoveFailed", "Email encontrado em spam reports do SendGrid.");
+            }
+
             return new SendGridDecision(false, "SpamReportSuppressed", "Email encontrado em spam reports do SendGrid.");
+        }
 
         if (await ExistsAsync($"asm/suppressions/global/{Uri.EscapeDataString(email)}", ct))
             return new SendGridDecision(false, "GlobalUnsubscribe", "Email encontrado em global unsubscribe do SendGrid.");
@@ -940,6 +1006,10 @@ sealed class NotificacaoResendOptions
     public string QueuePrefix { get; set; } = "FILA";
     public bool RemoveSendGridBlocks { get; set; } = true;
     public bool RemoveTemporaryBounces { get; set; } = true;
+    /// <summary>Remove spam report no SendGrid antes do reenvio (uso operacional pontual; risco de compliance).</summary>
+    public bool RemoveSpamReports { get; set; }
+    /// <summary>Remove bounce permanente no SendGrid antes do reenvio (uso operacional pontual).</summary>
+    public bool RemoveHardBounces { get; set; }
     public bool ReprocessLegacyBounceSuppressed { get; set; } = true;
     public bool DryRun { get; set; }
 }
